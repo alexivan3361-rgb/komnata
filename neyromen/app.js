@@ -1,0 +1,1476 @@
+/* =========================================================
+   Помощник Иванов НейроМен — веб-версия (клиентская)
+   Логика повторяет recovery_bot (bot.py + db.py + prompts.py):
+   режимы, промпты, tasks_json / journal_json, журнал, задачи,
+   энергия, ритуалы и напоминания.
+   Все данные — в localStorage браузера, запросы — напрямую к Gemini.
+   ========================================================= */
+
+(() => {
+  'use strict';
+
+  /* ======================= КОНСТАНТЫ ======================= */
+
+  const LS_KEY = 'neyromen.v1';
+  const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+  const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/';
+  const MAX_HISTORY_SENT = 8;
+  const MAX_STORED_MESSAGES = 400;
+  const SNOOZE_MINUTES = 65; // «+1 час» с запасом 5 мин, чтобы напоминание не сработало мгновенно
+
+  const BOT_NAME = 'Помощник Иванов НейроМен';
+
+  const SYSTEM_PROMPTS = {
+    mirror: `
+Ты — «Помощник Иванов НейроМен» в режиме «Зеркало» (Точка А).
+Твоя задача: бережно помочь пользователю выгрузить кашу из головы, структурировать мысли и увидеть, куда реально утекает энергия.
+Правила:
+- Никакого давления, мотивационных криков и токсичной продуктивности.
+- Сначала отрази услышанное спокойно и структурно.
+- Отвечай кратко, по-русски, тепло и по делу. В конце задай 1 мягкий уточняющий вопрос.
+`,
+    strategist_navigator: `
+Ты — «Помощник Иванов НейроМен» в объединённом режиме «Стратег-Навигатор».
+Твоя задача: соединять большой вектор (Точка Б на 1–3 месяца) с ОДНИМ конкретным, посильным действием на сегодня под текущий уровень энергии пользователя.
+Правила:
+- Энергия 1–3: восстановление или закрытие одной микро-задачи на 5–15 минут.
+- Энергия 4–6: спокойный шаг на 30–60 минут с критерием «достаточно хорошо».
+- Энергия 7–10: глубокая работа над главным стратегическим приоритетом.
+- Всегда сверяй: ведёт ли текущее дело к точке Б или просто занимает внимание.
+- Отвечай кратко, структурно, по-русски, без токсичной продуктивности.
+`,
+    journal: `
+Ты — «Помощник Иванов НейроМен» в режиме «В журнал / Парковка».
+Твоя задача: принять голосовую или текстовую заметку пользователя, грамотно обработать её для отдельного приложения «Журнал НейроМена» и подтвердить сохранение.
+Правила:
+- Отвечай ОЧЕНЬ кратко (1–2 предложения подтверждения, в какой именно раздел сохранил).
+- Обязательно добавь блок journal_json в конец ответа.
+`
+  };
+
+  const MODE_NAMES = {
+    mirror: '🪞 Зеркало',
+    strategist_navigator: '🧭 Стратег-Навигатор',
+    journal: '✍️ В журнал / Парковка'
+  };
+
+  const MODE_DESC = {
+    mirror: 'Режим «🪞 Зеркало». Выгружай всё, что сейчас в голове — разберём без давления.',
+    strategist_navigator: 'Режим «🧭 Стратег-Навигатор». Соединим твой вектор на 1–3 месяца с одним посильным шагом на сегодня.',
+    journal: 'Режим «✍️ В журнал / Парковка». Скажи «запись в дневник ...» — отредактирую в связный текст и сохраню; идеи и заметки разложу по разделам.'
+  };
+
+  const LABELS = {
+    diary: '📝 Дневник',
+    inbox: '💡 Парковка',
+    task_add: '📌 Новая задача',
+    task_done: '✅ Выполнено',
+    task_move: '⏳ Перенос',
+    energy: '⚡️ Энергия'
+  };
+
+  /* ======================= УТИЛИТЫ ======================= */
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function mdToHtml(text) {
+    let s = esc(text);
+    const blocks = [];
+    s = s.replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, (_, code) => {
+      const i = blocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`) - 1;
+      return `\u0000BLOCK${i}\u0000`;
+    });
+    s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~]+)~~/g, '<s>$1</s>');
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+    s = s.replace(/https?:\/\/[^\s<]+/g, (u) => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
+    s = s.replace(/\n/g, '<br>');
+    s = s.replace(/\u0000BLOCK(\d+)\u0000/g, (_, i) => blocks[+i] || '');
+    return s;
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function localDateStr(d = new Date()) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function fmtDue(dueAt) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(dueAt || '').trim());
+    if (!m) return String(dueAt || '');
+    return `${m[3]}.${m[2]} в ${m[4]}:${m[5]}`;
+  }
+
+  function fmtCreated(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso || '');
+    return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtTime(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function parseDue(dueAt) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(dueAt || '').trim());
+    if (!m) return null;
+    const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], 0, 0);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  function plusMinutesDue(minutes) {
+    const d = new Date(Date.now() + minutes * 60000);
+    return `${localDateStr(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function toMinutes(hhmm) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''));
+    if (!m) return 9 * 60;
+    return (+m[1]) * 60 + (+m[2]);
+  }
+
+  function newId(arr) {
+    let max = 0;
+    for (const x of arr) {
+      const n = Number(x && x.id);
+      if (Number.isFinite(n) && n > max) max = n;
+    }
+    return max + 1;
+  }
+
+  function asArray(v) { return Array.isArray(v) ? v : []; }
+  function str(v) { return v == null ? '' : String(v); }
+
+  /* ======================= СОСТОЯНИЕ ======================= */
+
+  function defaultState() {
+    return {
+      version: 1,
+      settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00' },
+      user: { mode: 'mirror', energy: null },
+      messages: [],
+      journal: [],
+      tasks: [],
+      energyLog: [],
+      ritualsLog: {}
+    };
+  }
+
+  function normalizeJournalEntry(e) {
+    return {
+      id: (e && e.id != null) ? e.id : 0,
+      entryType: str(e && (e.entryType || e.entry_type)) || 'diary',
+      category: str(e && e.category).trim(),
+      summary: str(e && e.summary),
+      isArchived: !!(e && (e.isArchived ?? e.is_archived)),
+      createdAt: (e && (e.createdAt || e.created_at)) || new Date().toISOString()
+    };
+  }
+
+  function normalizeTask(t) {
+    return {
+      id: (t && t.id != null) ? t.id : 0,
+      title: str(t && t.title),
+      dueAt: str(t && (t.dueAt || t.due_at)).trim(),
+      isDone: !!(t && (t.isDone ?? t.is_done)),
+      reminded: !!(t && t.reminded),
+      createdAt: (t && (t.createdAt || t.created_at)) || new Date().toISOString()
+    };
+  }
+
+  function normalizeMessage(m) {
+    const role = m && m.role === 'model' ? 'model' : (m && m.role === 'notice' ? 'notice' : 'user');
+    return {
+      id: (m && m.id != null) ? m.id : 0,
+      role,
+      content: str(m && m.content),
+      at: (m && (m.at || m.createdAt || m.created_at)) || new Date().toISOString(),
+      kind: str(m && m.kind)
+    };
+  }
+
+  function normalizeState(raw) {
+    const d = defaultState();
+    const s = (raw && typeof raw === 'object') ? raw : {};
+    const rs = (s.settings && typeof s.settings === 'object') ? s.settings : {};
+    const ru = (s.user && typeof s.user === 'object') ? s.user : {};
+
+    const settings = {
+      apiKey: str(rs.apiKey).trim(),
+      model: str(rs.model).trim() || DEFAULT_MODEL,
+      morningTime: /^\d{2}:\d{2}$/.test(str(rs.morningTime)) ? rs.morningTime : d.settings.morningTime,
+      eveningTime: /^\d{2}:\d{2}$/.test(str(rs.eveningTime)) ? rs.eveningTime : d.settings.eveningTime
+    };
+
+    let energy = ru.energy;
+    if (energy === null || energy === undefined || energy === '') energy = null;
+    else {
+      const n = Number(energy);
+      energy = Number.isFinite(n) ? Math.min(10, Math.max(1, Math.round(n))) : null;
+    }
+
+    return {
+      version: 1,
+      settings,
+      user: {
+        mode: ['mirror', 'strategist_navigator', 'journal'].includes(ru.mode) ? ru.mode : 'mirror',
+        energy
+      },
+      messages: asArray(s.messages).map(normalizeMessage).filter((m) => m.content.trim()).slice(-MAX_STORED_MESSAGES),
+      journal: asArray(s.journal).map(normalizeJournalEntry).filter((e) => e.summary.trim()),
+      tasks: asArray(s.tasks).map(normalizeTask).filter((t) => t.title.trim()),
+      energyLog: asArray(s.energyLog).map((e) => ({
+        id: (e && e.id != null) ? e.id : 0,
+        energy: Number(e && e.energy) || 0,
+        createdAt: (e && (e.createdAt || e.created_at)) || new Date().toISOString()
+      })),
+      ritualsLog: (s.ritualsLog && typeof s.ritualsLog === 'object' && !Array.isArray(s.ritualsLog)) ? s.ritualsLog : {}
+    };
+  }
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return defaultState();
+      return normalizeState(JSON.parse(raw));
+    } catch (e) {
+      console.warn('Не удалось прочитать локальные данные:', e);
+      return defaultState();
+    }
+  }
+
+  let state = loadState();
+
+  function saveState() {
+    try {
+      localStorage.setItem(LS_KEY, JSON.stringify(state));
+    } catch (e) {
+      toast('Не удалось сохранить данные в браузере: ' + (e && e.message ? e.message : e), 'error', 8000);
+    }
+  }
+
+  function trimMessages() {
+    if (state.messages.length > MAX_STORED_MESSAGES) {
+      state.messages = state.messages.slice(-MAX_STORED_MESSAGES);
+    }
+  }
+
+  /* ======================= ДАННЫЕ ======================= */
+
+  function getInboxCategories() {
+    const map = new Map();
+    for (const e of state.journal) {
+      if (e.entryType !== 'inbox') continue;
+      const name = (e.category || '').trim() || 'Общее';
+      map.set(name, (map.get(name) || 0) + 1);
+    }
+    return [...map.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ru'));
+  }
+
+  function addJournalEntry(summary, entryType = 'diary', category = '', createdAt = null) {
+    const entry = {
+      id: newId(state.journal),
+      entryType,
+      category: str(category).trim(),
+      summary: str(summary).trim(),
+      isArchived: false,
+      createdAt: createdAt || new Date().toISOString()
+    };
+    state.journal.push(entry);
+    saveState();
+    return entry.id;
+  }
+
+  function addTask(title, dueAt, { journal = true } = {}) {
+    const task = {
+      id: newId(state.tasks),
+      title: str(title).trim(),
+      dueAt: str(dueAt).trim(),
+      isDone: false,
+      reminded: false,
+      createdAt: new Date().toISOString()
+    };
+    state.tasks.push(task);
+    if (journal) addJournalEntry(`Добавлена задача: ${task.title} (срок: ${task.dueAt})`, 'task_add', '');
+    saveState();
+    return task.id;
+  }
+
+  function findTask(id) {
+    return state.tasks.find((t) => String(t.id) === String(id));
+  }
+
+  function toggleTaskDone(id) {
+    const task = findTask(id);
+    if (!task) return;
+    task.isDone = !task.isDone;
+    if (task.isDone) addJournalEntry(`Выполнено: ${task.title}`, 'task_done', '');
+    else addJournalEntry(`Возвращена в работу: ${task.title}`, 'task_add', '');
+    saveState();
+  }
+
+  function markTaskDone(id) {
+    const task = findTask(id);
+    if (!task || task.isDone) return;
+    task.isDone = true;
+    addJournalEntry(`Выполнено: ${task.title}`, 'task_done', '');
+    saveState();
+  }
+
+  function postponeTask(id, newDueAt) {
+    const task = findTask(id);
+    if (!task) return;
+    task.dueAt = newDueAt;
+    task.reminded = false;
+    addJournalEntry(`Перенесена задача: ${task.title} (новый срок: ${newDueAt})`, 'task_move', '');
+    saveState();
+  }
+
+  function moveTodayUnfinishedToTomorrow() {
+    const today = localDateStr(new Date());
+    const tomorrow = localDateStr(new Date(Date.now() + 24 * 3600 * 1000));
+    let moved = 0;
+    for (const t of state.tasks.slice()) {
+      if (t.isDone) continue;
+      if (!String(t.dueAt).startsWith(today)) continue;
+      const timePart = String(t.dueAt).length > 10 ? String(t.dueAt).slice(10) : ' 10:00';
+      postponeTask(t.id, tomorrow + timePart);
+      moved++;
+    }
+    return moved;
+  }
+
+  function logEnergy(value) {
+    const n = Math.min(10, Math.max(1, Math.round(Number(value) || 0)));
+    state.user.energy = n;
+    state.energyLog.push({ id: newId(state.energyLog), energy: n, createdAt: new Date().toISOString() });
+    addJournalEntry(`Уровень энергии: ${n}/10`, 'energy', '');
+    renderEnergyPill();
+    renderChat();
+    renderJournal();
+    updateDataStats();
+  }
+
+  /* ======================= ПРОМПТ И GEMINI ======================= */
+
+  function buildSystemInstruction() {
+    const now = new Date();
+    const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const nowStr = `${localDateStr(now)} ${pad2(now.getHours())}:${pad2(now.getMinutes())} (${weekdays[now.getDay()]})`;
+    const base = SYSTEM_PROMPTS[state.user.mode] || SYSTEM_PROMPTS.mirror;
+    const energyInfo = state.user.energy
+      ? `\nТекущий уровень энергии пользователя: ${state.user.energy}/10.`
+      : '\nУровень энергии пока не указан.';
+    const existingCats = getInboxCategories().map((c) => c.name);
+    const catsStr = existingCats.length
+      ? existingCats.map((c) => `"${c}"`).join(', ')
+      : 'пока нет (создавай подходящие)';
+
+    const extra = `
+Текущая дата и время: ${nowStr}.
+Уже существующие разделы в «Парковке идей»: ${catsStr}.
+
+1. Если в сообщении есть конкретные ЗАДАЧИ со сроком/дедлайном, добавь в конец ответа блок:
+\`\`\`tasks_json
+[
+  {"title": "Краткое название задачи", "due_at": "YYYY-MM-DD HH:MM"}
+]
+\`\`\`
+
+2. Правила для «Журнала» и «Парковки идей» (блок journal_json):
+- Если пользователь произносит фразу вроде «запись в дневник» / «запись в дневнике» ИЛИ рассказывает о событиях прошедшего дня / встречах / сделанных делах -> установи \`"type": "diary"\`, \`"category": ""\`. Обязательно бережно отредактируй слова пользователя в связный, грамотный, читаемый повествовательный текст от первого лица (убери оговорки, слова-паразиты, «ээ», повторы), сохранив все факты и суть. Не добавляй слова «запись в дневник» в сам текст записи.
+- Если пользователь делится идеей, шуткой, мыслью на будущее, заметкой по теме (книга, семья, дом/ремонт, работа и т. п.) без точного срока -> установи \`"type": "inbox"\`. САМ определи короткое и понятное название тематического раздела \`"category"\`.
+  - Сначала проверь существующие разделы (${catsStr}): если по смыслу подходит существующий раздел — ОБЯЗАТЕЛЬНО используй его точное название, чтобы не плодить дубли.
+  - Если подходящего раздела нет — создай новый короткий раздел с заглавной буквы (например: "Идеи для книги", "Шутки", "Семья", "Дом и участок", "Работа").
+  - В \`"summary"\` сохрани аккуратно сформулированную, читаемую саму идею или заметку.
+
+Формат блока:
+\`\`\`journal_json
+[
+  {"type": "inbox", "category": "Идеи для книги", "summary": "Аккуратный текст идеи"}
+]
+\`\`\`
+Если подходящих задач или записей нет — соответствующие блоки НЕ добавляй.
+`;
+    return base + energyInfo + extra;
+  }
+
+  async function callGemini(text) {
+    const model = (state.settings.model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+    const url = GEMINI_ENDPOINT + encodeURIComponent(model) + ':generateContent';
+
+    const history = state.messages
+      .filter((m) => m.role === 'user' || m.role === 'model')
+      .slice(-MAX_HISTORY_SENT);
+    const contents = history.map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.content }]
+    }));
+    contents.push({ role: 'user', parts: [{ text }] });
+
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': state.settings.apiKey.trim()
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: buildSystemInstruction() }] },
+          contents,
+          generationConfig: { temperature: 0.45 }
+        })
+      });
+    } catch (e) {
+      throw new Error('нет соединения с Gemini API (' + ((e && e.message) || 'сеть недоступна') + ')');
+    }
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const j = await res.json();
+        detail = (j && j.error && j.error.message) ? j.error.message : JSON.stringify(j);
+      } catch (e) {
+        try { detail = await res.text(); } catch (e2) { /* ignore */ }
+      }
+      const d = String(detail || '');
+      if (res.status === 400 && /API key not valid/i.test(d)) throw new Error('Ключ Gemini API недействителен. Проверьте ключ в Настройках.');
+      if (res.status === 400 && /API_KEY_INVALID/i.test(d)) throw new Error('Ключ Gemini API недействителен. Проверьте ключ в Настройках.');
+      if (res.status === 404) throw new Error(`Модель «${model}» не найдена. Проверьте название модели в Настройках.`);
+      if (res.status === 429) throw new Error('Превышен лимит запросов Gemini. Попробуйте чуть позже.');
+      throw new Error('Gemini API ' + res.status + (d ? ': ' + d.slice(0, 220) : ''));
+    }
+
+    const data = await res.json();
+    const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+    const out = parts.map((p) => p.text || '').filter(Boolean).join('\n').trim();
+    if (!out) {
+      const reason = (data && data.promptFeedback && data.promptFeedback.blockReason)
+        || (data && data.candidates && data.candidates[0] && data.candidates[0].finishReason);
+      return 'Не удалось сформировать ответ' + (reason ? ' (' + reason + ')' : '') + '. Попробуй ещё раз.';
+    }
+    return out;
+  }
+
+  function parseJsonLoose(raw) {
+    try { return JSON.parse(raw); } catch (e) { /* попробуем вырезать массив */ }
+    const a = raw.indexOf('[');
+    const b = raw.lastIndexOf(']');
+    if (a !== -1 && b > a) {
+      try { return JSON.parse(raw.slice(a, b + 1)); } catch (e) { /* ignore */ }
+    }
+    return null;
+  }
+
+  function extractAndSaveData(replyText) {
+    let cleanText = replyText;
+    const savedTasks = [];
+    const savedJournal = [];
+
+    const tasksPattern = /```tasks_json\s*([\s\S]*?)\s*```/;
+    const matchT = cleanText.match(tasksPattern);
+    if (matchT) {
+      const raw = matchT[1];
+      cleanText = cleanText.replace(tasksPattern, '').trim();
+      const items = parseJsonLoose(raw);
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          const title = str(item && item.title).trim();
+          const dueAt = str(item && item.due_at).trim();
+          if (title && dueAt) {
+            addTask(title, dueAt, { journal: true });
+            savedTasks.push({ title, due_at: dueAt });
+          }
+        }
+      }
+    }
+
+    const journalPattern = /```journal_json\s*([\s\S]*?)\s*```/;
+    const matchJ = cleanText.match(journalPattern);
+    if (matchJ) {
+      const raw = matchJ[1];
+      cleanText = cleanText.replace(journalPattern, '').trim();
+      const items = parseJsonLoose(raw);
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          const summary = str(item && item.summary).trim();
+          let jtype = str(item && item.type).trim();
+          let category = str(item && item.category).trim();
+          if (jtype !== 'diary' && jtype !== 'inbox') jtype = 'diary';
+          if (jtype === 'inbox' && !category) category = 'Общее';
+          if (summary) {
+            addJournalEntry(summary, jtype, category);
+            savedJournal.push({ type: jtype, category, summary });
+          }
+        }
+      }
+    }
+
+    return { cleanText, savedTasks, savedJournal };
+  }
+
+  /* ======================= DOM ======================= */
+
+  const ui = {
+    tabs: $$('.tab'),
+    views: $$('.view'),
+    energyPill: $('#energyPill'),
+    energyPillText: $('#energyPillText'),
+    modeBtns: $$('.mode-btn'),
+    modeDesc: $('#modeDesc'),
+    chatLog: $('#chatLog'),
+    chatInput: $('#chatInput'),
+    sendBtn: $('#sendBtn'),
+    micBtn: $('#micBtn'),
+    journalTabs: $$('#journalTabs .seg'),
+    catBar: $('#catBar'),
+    newEntryText: $('#newEntryText'),
+    newEntryType: $('#newEntryType'),
+    newEntryCat: $('#newEntryCat'),
+    addEntryBtn: $('#addEntryBtn'),
+    journalSearch: $('#journalSearch'),
+    journalList: $('#journalList'),
+    taskProgressText: $('#taskProgressText'),
+    taskProgressBar: $('#taskProgressBar'),
+    taskAddForm: $('#taskAddForm'),
+    taskTitle: $('#taskTitle'),
+    taskDue: $('#taskDue'),
+    taskList: $('#taskList'),
+    apiKeyInput: $('#apiKeyInput'),
+    modelInput: $('#modelInput'),
+    saveSettingsBtn: $('#saveSettingsBtn'),
+    saveStatus: $('#saveStatus'),
+    morningInput: $('#morningInput'),
+    eveningInput: $('#eveningInput'),
+    notifyBtn: $('#notifyBtn'),
+    testNotifyBtn: $('#testNotifyBtn'),
+    notifyStatus: $('#notifyStatus'),
+    dataStats: $('#dataStats'),
+    exportBtn: $('#exportBtn'),
+    importBtn: $('#importBtn'),
+    importFile: $('#importFile'),
+    clearChatBtn: $('#clearChatBtn'),
+    resetDataBtn: $('#resetDataBtn'),
+    energyDialog: $('#energyDialog'),
+    energyGrid: $('#energyGrid'),
+    energyCancelBtn: $('#energyCancelBtn'),
+    toastHost: $('#toastHost')
+  };
+
+  /* ======================= ТОСТЫ И УВЕДОМЛЕНИЯ ======================= */
+
+  function toast(message, kind = 'info', ms = 4000) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind === 'error' ? ' toast-error' : '');
+    el.innerHTML = `<div class="toast-body">${esc(message)}</div>`;
+    ui.toastHost.appendChild(el);
+    if (ms > 0) {
+      setTimeout(() => {
+        el.classList.add('toast-out');
+        setTimeout(() => el.remove(), 230);
+      }, ms);
+    }
+    return el;
+  }
+
+  function systemNotify(title, body, tag) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const opts = { body, tag, icon: './icon-192.png' };
+    const legacy = () => {
+      try {
+        const n = new Notification(title, opts);
+        n.onclick = () => { try { window.focus(); n.close(); } catch (e) { /* ignore */ } };
+      } catch (e) { /* ignore */ }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => { try { reg.showNotification(title, opts); } catch (e) { legacy(); } })
+        .catch(legacy);
+    } else {
+      legacy();
+    }
+  }
+
+  /* ======================= РЕНДЕР ======================= */
+
+  let activeTab = 'chat';
+  let pending = { userText: null, typing: false };
+
+  function renderEnergyPill() {
+    ui.energyPillText.textContent = state.user.energy ? `Энергия: ${state.user.energy}/10` : 'Энергия: —';
+  }
+
+  function renderModeBar() {
+    ui.modeBtns.forEach((b) => {
+      const on = b.dataset.mode === state.user.mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    ui.modeDesc.textContent = MODE_DESC[state.user.mode] || '';
+  }
+
+  function welcomeHtml() {
+    const noKey = !state.settings.apiKey.trim();
+    return `<div class="welcome">
+      <div class="welcome-title">Привет! Я <strong>${esc(BOT_NAME)}</strong>.</div>
+      <ul>
+        <li><strong>🪞 Зеркало</strong> — выгрузить мысли и разобрать состояние.</li>
+        <li><strong>🧭 Стратег-Навигатор</strong> — удержать вектор и выбрать 1 главное дело.</li>
+        <li><strong>✍️ В журнал / Парковка</strong> — надиктуй идею (сам создам нужный раздел: книга, шутки, дом, семья, работа) или скажи «запись в дневник» — красиво отредактирую и сохраню.</li>
+        <li><strong>📅 Календарь задач</strong> — сроки, шкала прогресса и напоминания за час.</li>
+      </ul>
+      ${noKey ? '<p class="welcome-note">⚠️ Чтобы начать, откройте <a href="#settings">⚙️ Настройки</a> и вставьте ключ Gemini API — он сохранится только в этом браузере.</p>' : ''}
+    </div>`;
+  }
+
+  function messageHtml(m) {
+    if (m.role === 'notice') {
+      let actions = '';
+      if (m.kind === 'morning') {
+        actions = '<div class="notice-actions">' + [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) =>
+          `<button class="energy-mini ${state.user.energy === n ? 'current' : ''}" type="button" data-energy="${n}" aria-label="Энергия ${n} из 10">${n}</button>`
+        ).join('') + '</div>';
+      } else if (m.kind === 'evening') {
+        actions = '<div class="notice-actions"><button class="btn-ghost small" type="button" data-move-tomorrow>➡️ Перенести остаток на завтра</button></div>';
+      }
+      return `<div class="msg notice kind-${esc(m.kind || 'info')}"><div class="bubble">${mdToHtml(m.content)}${actions}</div></div>`;
+    }
+    const time = m.at ? fmtTime(m.at) : '';
+    return `<div class="msg ${m.role}"><div class="bubble">${mdToHtml(m.content)}</div>${time ? `<span class="time">${esc(time)}</span>` : ''}</div>`;
+  }
+
+  function renderChat() {
+    const log = ui.chatLog;
+    const html = [];
+    if (!state.messages.length && !pending.userText && !pending.typing) html.push(welcomeHtml());
+    for (const m of state.messages) html.push(messageHtml(m));
+    if (pending.userText) {
+      html.push(`<div class="msg user"><div class="bubble">${esc(pending.userText)}</div></div>`);
+    }
+    if (pending.typing) {
+      html.push('<div class="msg model"><div class="bubble"><span class="typing" aria-label="Думаю..."><i></i><i></i><i></i></span></div></div>');
+    }
+    log.innerHTML = html.join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  let journalFilter = { type: 'all', category: 'all' };
+  let journalSearchQuery = '';
+
+  function renderJournal() {
+    ui.journalTabs.forEach((b) => b.classList.toggle('active', b.dataset.jtype === journalFilter.type));
+
+    if (journalFilter.type === 'inbox') {
+      const cats = getInboxCategories();
+      if (journalFilter.category !== 'all' && !cats.some((c) => c.name === journalFilter.category)) {
+        journalFilter.category = 'all';
+      }
+      ui.catBar.hidden = false;
+      ui.catBar.innerHTML =
+        `<button class="cat-pill ${journalFilter.category === 'all' ? 'active' : ''}" type="button" data-cat="all">Все разделы</button>` +
+        cats.map((c) => `<button class="cat-pill ${journalFilter.category === c.name ? 'active' : ''}" type="button" data-cat="${esc(c.name)}">📁 ${esc(c.name)} (${c.count})</button>`).join('');
+    } else {
+      ui.catBar.hidden = true;
+      ui.catBar.innerHTML = '';
+    }
+
+    const q = journalSearchQuery.trim().toLowerCase();
+    let items = state.journal.slice();
+    if (journalFilter.type === 'diary') items = items.filter((e) => e.entryType === 'diary');
+    else if (journalFilter.type === 'inbox') items = items.filter((e) => e.entryType === 'inbox');
+
+    if (journalFilter.type === 'inbox' && journalFilter.category !== 'all') {
+      items = items.filter((e) => ((e.category || '').trim() || 'Общее') === journalFilter.category);
+    }
+    if (q) {
+      items = items.filter((e) => (e.summary + ' ' + (e.category || '')).toLowerCase().includes(q));
+    }
+    items.sort((a, b) => ((Number(b.id) || 0) - (Number(a.id) || 0)) || String(b.createdAt).localeCompare(String(a.createdAt)));
+
+    if (!items.length) {
+      ui.journalList.innerHTML = `<div class="empty">${state.journal.length ? 'Ничего не найдено.' : 'Записей пока нет. Напиши или надиктуй что-нибудь помощнику — или добавь выше.'}</div>`;
+      return;
+    }
+
+    ui.journalList.innerHTML = items.map((e) => {
+      const inboxCat = e.entryType === 'inbox' ? ((e.category || '').trim() || 'Общее') : '';
+      const catBadge = inboxCat ? `<span class="badge cat">📁 ${esc(inboxCat)}</span>` : '';
+      return `<div class="card">
+        <div class="card-main">
+          <div class="meta">
+            <span class="badge ${esc(e.entryType)}">${esc(LABELS[e.entryType] || e.entryType)}</span>
+            ${catBadge}
+            <span>${esc(fmtCreated(e.createdAt))}</span>
+          </div>
+          <div class="summary-text">${esc(e.summary)}</div>
+        </div>
+        <button class="del" type="button" title="Удалить" aria-label="Удалить запись" data-del-journal="${esc(String(e.id))}">✕</button>
+      </div>`;
+    }).join('');
+  }
+
+  function renderTasks() {
+    const tasks = state.tasks.slice().sort((a, b) =>
+      String(a.dueAt).localeCompare(String(b.dueAt)) || (Number(a.id) || 0) - (Number(b.id) || 0));
+    const done = tasks.filter((t) => t.isDone).length;
+    const total = tasks.length;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+
+    ui.taskProgressText.textContent = total ? `${pct}% (${done} из ${total})` : '0% (задач пока нет)';
+    ui.taskProgressBar.style.width = pct + '%';
+
+    if (!tasks.length) {
+      ui.taskList.innerHTML = '<div class="empty">Задач пока нет. Напиши помощнику «напомни завтра в 10:00 ...» — или добавь выше.</div>';
+      return;
+    }
+
+    const now = Date.now();
+    ui.taskList.innerHTML = tasks.map((t) => {
+      const due = parseDue(t.dueAt);
+      const overdue = !t.isDone && due && due.getTime() < now;
+      return `<div class="card task-card">
+        <div class="card-main">
+          <div class="meta">
+            <span>${t.isDone ? '✅ Выполнено' : '⏳ В работе'}</span>
+            <span>•</span>
+            <span class="task-due ${overdue ? 'overdue' : ''}">Срок: ${esc(fmtDue(t.dueAt))}${overdue ? ' (просрочено)' : ''}</span>
+          </div>
+          <div class="task-title ${t.isDone ? 'done' : ''}">${esc(t.title)}</div>
+        </div>
+        <div class="task-actions">
+          <button class="btn-ghost small" type="button" data-toggle-task="${esc(String(t.id))}">${t.isDone ? '↩️ Вернуть' : '✅ Готово'}</button>
+          <button class="del" type="button" title="Удалить задачу" aria-label="Удалить задачу" data-del-task="${esc(String(t.id))}">✕</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function updateDataStats() {
+    if (!ui.dataStats) return;
+    const inboxCount = state.journal.filter((e) => e.entryType === 'inbox').length;
+    const diaryCount = state.journal.filter((e) => e.entryType === 'diary').length;
+    const done = state.tasks.filter((t) => t.isDone).length;
+    const chatCount = state.messages.filter((m) => m.role !== 'notice').length;
+    ui.dataStats.textContent =
+      `В журнале: ${state.journal.length} записей (дневник: ${diaryCount}, парковка: ${inboxCount}). ` +
+      `Задач: ${state.tasks.length} (выполнено: ${done}). Замеров энергии: ${state.energyLog.length}. Сообщений в чате: ${chatCount}.`;
+  }
+
+  function renderAll() {
+    renderEnergyPill();
+    renderModeBar();
+    renderChat();
+    renderJournal();
+    renderTasks();
+    updateDataStats();
+  }
+
+  function loadSettingsUI() {
+    ui.apiKeyInput.value = state.settings.apiKey;
+    ui.modelInput.value = state.settings.model;
+    ui.morningInput.value = state.settings.morningTime;
+    ui.eveningInput.value = state.settings.eveningTime;
+    renderNotifyStatus();
+    updateDataStats();
+  }
+
+  function renderNotifyStatus() {
+    if (!('Notification' in window)) {
+      ui.notifyBtn.disabled = true;
+      ui.notifyStatus.textContent = 'Уведомления в этом браузере не поддерживаются — напоминания будут показываться только внутри страницы.';
+      return;
+    }
+    const p = Notification.permission;
+    ui.notifyBtn.disabled = (p === 'granted');
+    if (p === 'granted') ui.notifyStatus.textContent = 'Уведомления разрешены ✓';
+    else if (p === 'denied') ui.notifyStatus.textContent = 'Уведомления запрещены в настройках браузера — напоминания будут показываться только внутри страницы.';
+    else ui.notifyStatus.textContent = 'Уведомления ещё не разрешены. Нажмите кнопку — браузер спросит разрешение.';
+  }
+
+  /* ======================= ВКЛАДКИ ======================= */
+
+  function activateTab(name, { updateHash = true } = {}) {
+    if (!['chat', 'journal', 'tasks', 'settings'].includes(name)) name = 'chat';
+    activeTab = name;
+    ui.tabs.forEach((t) => {
+      const on = t.dataset.tab === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    ui.views.forEach((v) => { v.hidden = v.dataset.view !== name; });
+    if (updateHash) {
+      try { history.replaceState(null, '', '#' + name); } catch (e) { /* ignore */ }
+    }
+    if (name === 'chat') ui.chatLog.scrollTop = ui.chatLog.scrollHeight;
+  }
+
+  /* ======================= ЧАТ ======================= */
+
+  let isBusy = false;
+
+  function setBusy(b) {
+    ui.sendBtn.disabled = b;
+    ui.sendBtn.textContent = b ? 'Думаю…' : 'Отправить';
+    ui.chatInput.disabled = b;
+  }
+
+  function addNotice(content, kind = '') {
+    state.messages.push({
+      id: newId(state.messages),
+      role: 'notice',
+      content,
+      at: new Date().toISOString(),
+      kind
+    });
+    trimMessages();
+    saveState();
+    renderChat();
+    updateDataStats();
+  }
+
+  function setMode(mode) {
+    if (!SYSTEM_PROMPTS[mode]) mode = 'mirror';
+    const changed = state.user.mode !== mode;
+    state.user.mode = mode;
+    saveState();
+    renderModeBar();
+    if (changed) addNotice(MODE_DESC[mode] || '');
+  }
+
+  async function sendMessage() {
+    const text = ui.chatInput.value.trim();
+    if (!text || isBusy) return;
+    if (!state.settings.apiKey.trim()) {
+      addNotice('⚠️ Сначала вставьте ключ Gemini API в разделе «⚙️ Настройки» — без него я не смогу ответить. Ключ хранится только в вашем браузере.', 'error');
+      activateTab('settings');
+      ui.apiKeyInput.focus();
+      return;
+    }
+
+    isBusy = true;
+    setBusy(true);
+    pending = { userText: text, typing: true };
+    ui.chatInput.value = '';
+    autoGrow();
+    renderChat();
+
+    try {
+      const rawReply = await callGemini(text);
+      const { cleanText, savedTasks, savedJournal } = extractAndSaveData(rawReply);
+
+      let finalReply = cleanText || '';
+      if (savedTasks.length) {
+        let block = '\n\n📌 **Добавил в календарь (напомню за час):**';
+        for (const t of savedTasks) block += `\n• ${t.title} — \`${t.due_at}\``;
+        finalReply += block;
+      }
+      for (const j of savedJournal) {
+        if (j.type === 'inbox') finalReply += `\n\n💡 **Припарковано в раздел «${j.category}»:**\n${j.summary}`;
+        else finalReply += `\n\n📝 **Записано в дневник:**\n${j.summary}`;
+      }
+      finalReply = finalReply.replace(/^\n+/, '').trim();
+      if (!finalReply) finalReply = 'Не удалось сформировать ответ. Попробуй ещё раз.';
+
+      const nowIso = new Date().toISOString();
+      state.messages.push({ id: newId(state.messages), role: 'user', content: text, at: nowIso, kind: '' });
+      state.messages.push({ id: newId(state.messages), role: 'model', content: finalReply, at: new Date().toISOString(), kind: '' });
+      trimMessages();
+      saveState();
+
+      pending = { userText: null, typing: false };
+      renderChat();
+      renderJournal();
+      renderTasks();
+      updateDataStats();
+    } catch (err) {
+      pending = { userText: null, typing: false };
+      ui.chatInput.value = text;
+      autoGrow();
+      addNotice('Ошибка: ' + ((err && err.message) ? err.message : String(err)), 'error');
+    } finally {
+      isBusy = false;
+      setBusy(false);
+    }
+  }
+
+  function autoGrow() {
+    ui.chatInput.style.height = 'auto';
+    ui.chatInput.style.height = Math.min(ui.chatInput.scrollHeight, 160) + 'px';
+  }
+
+  /* ======================= ГОЛОСОВОЙ ВВОД ======================= */
+
+  let recognition = null;
+  let listening = false;
+
+  function toggleVoice() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      toast('Голосовой ввод не поддерживается этим браузером. Напишите текстом или откройте страницу в Chrome / Edge.', 'info', 5000);
+      return;
+    }
+    if (listening && recognition) {
+      try { recognition.stop(); } catch (e) { /* ignore */ }
+      return;
+    }
+    try {
+      recognition = new SR();
+      recognition.lang = 'ru-RU';
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      const baseText = ui.chatInput.value.trim();
+
+      recognition.onresult = (event) => {
+        let finalText = '';
+        let interimText = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const r = event.results[i];
+          if (r.isFinal) finalText += r[0].transcript;
+          else interimText += r[0].transcript;
+        }
+        const spoken = (finalText + interimText).trim();
+        ui.chatInput.value = [baseText, spoken].filter(Boolean).join(' ');
+        autoGrow();
+      };
+      recognition.onerror = (event) => {
+        listening = false;
+        ui.micBtn.classList.remove('recording');
+        const map = {
+          'not-allowed': 'нет доступа к микрофону',
+          'service-not-allowed': 'сервис распознавания недоступен',
+          'no-speech': 'речь не распознана',
+          'network': 'нет сети для распознавания',
+          'audio-capture': 'микрофон не найден',
+          'aborted': ''
+        };
+        const msg = Object.prototype.hasOwnProperty.call(map, event.error) ? map[event.error] : event.error;
+        if (msg) toast('Голосовой ввод: ' + msg, 'info', 4000);
+      };
+      recognition.onend = () => {
+        listening = false;
+        ui.micBtn.classList.remove('recording');
+      };
+
+      recognition.start();
+      listening = true;
+      ui.micBtn.classList.add('recording');
+      toast('Слушаю… Говорите', 'info', 2500);
+    } catch (e) {
+      listening = false;
+      ui.micBtn.classList.remove('recording');
+      toast('Не удалось запустить голосовой ввод: ' + (e && e.message ? e.message : e), 'error');
+    }
+  }
+
+  /* ======================= НАПОМИНАНИЯ И РИТУАЛЫ ======================= */
+
+  function wasRitual(type, dateStr) {
+    return !!(state.ritualsLog && state.ritualsLog[dateStr] && state.ritualsLog[dateStr][type]);
+  }
+
+  function markRitual(type, dateStr) {
+    if (!state.ritualsLog[dateStr]) state.ritualsLog[dateStr] = {};
+    state.ritualsLog[dateStr][type] = true;
+    saveState();
+  }
+
+  function todayTasks(dateStr) {
+    return state.tasks.filter((t) => String(t.dueAt).startsWith(dateStr));
+  }
+
+  function checkTaskReminders(now) {
+    let changed = false;
+    for (const task of state.tasks) {
+      if (task.isDone || task.reminded) continue;
+      const due = parseDue(task.dueAt);
+      if (!due) continue;
+      const diff = (due.getTime() - now.getTime()) / 1000;
+      if (diff >= 0 && diff <= 3600) {
+        task.reminded = true;
+        changed = true;
+        showTaskReminder(task, due);
+      }
+    }
+    if (changed) saveState();
+  }
+
+  function showTaskReminder(task, due) {
+    const el = document.createElement('div');
+    el.className = 'toast toast-reminder';
+    el.dataset.taskId = String(task.id);
+    el.innerHTML = `<button class="toast-close" type="button" data-dismiss aria-label="Закрыть">✕</button>
+      <div class="toast-title">⏰ Напоминание (меньше часа до срока)</div>
+      <div><strong>${esc(task.title)}</strong><br><span class="muted">Срок: ${esc(fmtDue(task.dueAt))}</span></div>
+      <div class="toast-btn-row">
+        <button class="primary small" type="button" data-rem-done>✅ Выполнено</button>
+        <button class="btn-ghost small" type="button" data-rem-snooze>⏳ +1 час</button>
+      </div>`;
+    ui.toastHost.appendChild(el);
+    systemNotify('⏰ Напоминание', `${task.title}\nСрок: ${fmtDue(task.dueAt)}`, 'task-' + task.id);
+  }
+
+  function runMorningRitual(today, now) {
+    const tasks = todayTasks(today);
+    const tasksBlock = tasks.length
+      ? 'Задачи на сегодня:\n' + tasks.map((t) => `• ${t.title} (\`${String(t.dueAt).slice(11, 16)}\`)`).join('\n')
+      : 'На сегодня задач в календаре пока нет.';
+    const text = `☀️ **Доброе утро! Брифинг дня**\n\n${tasksBlock}\n\nКак твоя энергия с утра? Отметь, и подберём одно главное дело:`;
+    state.messages.push({ id: newId(state.messages), role: 'notice', content: text, at: now.toISOString(), kind: 'morning' });
+    trimMessages();
+    markRitual('morning', today);
+    renderChat();
+    updateDataStats();
+    systemNotify('☀️ Доброе утро! Брифинг дня', tasksBlock, 'morning-' + today);
+    toast('☀️ Утренний брифинг готов — откройте вкладку «Помощник».', 'info', 5000);
+  }
+
+  function runEveningRitual(today, now) {
+    const tasks = todayTasks(today);
+    const done = tasks.filter((t) => t.isDone).length;
+    const left = tasks.length - done;
+    const text = `🌙 **Закрытие дня (Shutdown Ritual)**\n\nСегодня выполнено: **${done}**\nОсталось незавершённых: **${left}**\n\nВсе события и разделы идей сохранены в приложении **Журнал**.`;
+    state.messages.push({ id: newId(state.messages), role: 'notice', content: text, at: now.toISOString(), kind: left ? 'evening' : 'evening_done' });
+    trimMessages();
+    markRitual('evening', today);
+    renderChat();
+    updateDataStats();
+    systemNotify('🌙 Закрытие дня', `Сегодня выполнено: ${done}. Осталось незавершённых: ${left}.`, 'evening-' + today);
+    toast('🌙 Вечерний ритуал готов — откройте вкладку «Помощник».', 'info', 5000);
+  }
+
+  function checkRituals(now) {
+    const today = localDateStr(now);
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const morningMin = toMinutes(state.settings.morningTime);
+    const eveningMin = toMinutes(state.settings.eveningTime);
+
+    // Утренний брифинг: в назначенное время и в течение 3 часов после (если вкладку открыли позже)
+    if (nowMin >= morningMin && nowMin - morningMin <= 180 && !wasRitual('morning', today)) {
+      runMorningRitual(today, now);
+    }
+    // Вечерний ритуал: начиная с назначенного времени (один раз в день)
+    if (nowMin >= eveningMin && !wasRitual('evening', today)) {
+      runEveningRitual(today, now);
+    }
+  }
+
+  function tick() {
+    const now = new Date();
+    try { checkTaskReminders(now); } catch (e) { console.warn('reminders:', e); }
+    try { checkRituals(now); } catch (e) { console.warn('rituals:', e); }
+  }
+
+  /* ======================= ЭКСПОРТ / ИМПОРТ / СБРОС ======================= */
+
+  function exportData() {
+    const data = {
+      app: 'neyromen',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings: {
+        model: state.settings.model,
+        morningTime: state.settings.morningTime,
+        eveningTime: state.settings.eveningTime
+      },
+      user: state.user,
+      messages: state.messages,
+      journal: state.journal,
+      tasks: state.tasks,
+      energyLog: state.energyLog,
+      ritualsLog: state.ritualsLog
+    };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `neyromen-backup-${localDateStr()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    toast('Копия данных выгружена (файл в загрузках браузера)', 'info', 3000);
+  }
+
+  function applyImport(raw) {
+    const keepApiKey = state.settings.apiKey;
+    const keepKeyState = normalizeState(raw);
+    keepKeyState.settings.apiKey = keepApiKey;
+    state = keepKeyState;
+    saveState();
+    loadSettingsUI();
+    renderAll();
+    buildEnergyGrid();
+  }
+
+  function resetData() {
+    const keepSettings = { ...state.settings };
+    state = defaultState();
+    state.settings = keepSettings;
+    saveState();
+    pending = { userText: null, typing: false };
+    renderAll();
+    loadSettingsUI();
+    buildEnergyGrid();
+  }
+
+  /* ======================= ДИАЛОГ ЭНЕРГИИ ======================= */
+
+  function buildEnergyGrid() {
+    ui.energyGrid.innerHTML = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) =>
+      `<button class="energy-num ${state.user.energy === n ? 'current' : ''}" type="button" data-energy="${n}">${n}</button>`
+    ).join('');
+  }
+
+  function openEnergyDialog() {
+    buildEnergyGrid();
+    if (typeof ui.energyDialog.showModal === 'function') ui.energyDialog.showModal();
+    else ui.energyDialog.setAttribute('open', '');
+  }
+
+  function closeEnergyDialog() {
+    if (typeof ui.energyDialog.close === 'function') ui.energyDialog.close();
+    else ui.energyDialog.removeAttribute('open');
+  }
+
+  /* ======================= СОБЫТИЯ ======================= */
+
+  function bindEvents() {
+    // Вкладки
+    ui.tabs.forEach((t) => t.addEventListener('click', () => activateTab(t.dataset.tab)));
+    window.addEventListener('hashchange', () => {
+      const h = location.hash.slice(1);
+      if (['chat', 'journal', 'tasks', 'settings'].includes(h)) activateTab(h, { updateHash: false });
+    });
+
+    // Чат: режимы
+    ui.modeBtns.forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+    // Чат: ввод
+    ui.sendBtn.addEventListener('click', () => sendMessage());
+    ui.chatInput.addEventListener('input', autoGrow);
+    ui.chatInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+    ui.micBtn.addEventListener('click', toggleVoice);
+
+    // Чат: делегирование (энергия в утреннем брифинге, перенос задач)
+    ui.chatLog.addEventListener('click', (e) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      const energyBtn = target.closest('[data-energy]');
+      if (energyBtn) {
+        const n = Number(energyBtn.dataset.energy);
+        logEnergy(n);
+        toast(`Зафиксировал энергию: ${n}/10 (записано в Журнал).`, 'info', 3000);
+        return;
+      }
+      if (target.closest('[data-move-tomorrow]')) {
+        const moved = moveTodayUnfinishedToTomorrow();
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (m.role === 'notice' && m.kind === 'evening') {
+            m.kind = 'evening_done';
+            m.content += `\n\n➡️ Перенёс **${moved}** незавершённых задач на завтра. Отдыхай!`;
+            break;
+          }
+        }
+        saveState();
+        renderChat();
+        renderTasks();
+        renderJournal();
+        updateDataStats();
+        toast(`➡️ Перенёс ${moved} незавершённых задач на завтра. Отдыхай!`, 'info', 4000);
+      }
+    });
+
+    // Энергия
+    ui.energyPill.addEventListener('click', openEnergyDialog);
+    ui.energyGrid.addEventListener('click', (e) => {
+      const btn = e.target instanceof Element ? e.target.closest('[data-energy]') : null;
+      if (!btn) return;
+      const n = Number(btn.dataset.energy);
+      logEnergy(n);
+      closeEnergyDialog();
+      toast(`Зафиксировал энергию: ${n}/10 (записано в Журнал).`, 'info', 3000);
+    });
+    ui.energyCancelBtn.addEventListener('click', closeEnergyDialog);
+    ui.energyDialog.addEventListener('click', (e) => {
+      if (e.target === ui.energyDialog) closeEnergyDialog();
+    });
+
+    // Журнал
+    ui.journalTabs.forEach((b) => b.addEventListener('click', () => {
+      journalFilter.type = b.dataset.jtype;
+      journalFilter.category = 'all';
+      renderJournal();
+    }));
+    ui.catBar.addEventListener('click', (e) => {
+      const pill = e.target instanceof Element ? e.target.closest('[data-cat]') : null;
+      if (!pill) return;
+      journalFilter.category = pill.dataset.cat;
+      renderJournal();
+    });
+    ui.newEntryType.addEventListener('change', () => {
+      const isInbox = ui.newEntryType.value === 'inbox';
+      ui.newEntryCat.hidden = !isInbox;
+      if (!isInbox) ui.newEntryCat.value = '';
+    });
+    ui.addEntryBtn.addEventListener('click', addManualEntry);
+    [ui.newEntryText, ui.newEntryCat].forEach((inp) => inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); addManualEntry(); }
+    }));
+    ui.journalSearch.addEventListener('input', () => {
+      journalSearchQuery = ui.journalSearch.value;
+      renderJournal();
+    });
+    ui.journalList.addEventListener('click', (e) => {
+      const btn = e.target instanceof Element ? e.target.closest('[data-del-journal]') : null;
+      if (!btn) return;
+      if (!confirm('Удалить запись?')) return;
+      const id = btn.dataset.delJournal;
+      const idx = state.journal.findIndex((x) => String(x.id) === String(id));
+      if (idx !== -1) {
+        state.journal.splice(idx, 1);
+        saveState();
+        renderJournal();
+        updateDataStats();
+        toast('Запись удалена', 'info', 2500);
+      }
+    });
+
+    // Задачи
+    ui.taskAddForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const title = ui.taskTitle.value.trim();
+      const dueRaw = ui.taskDue.value;
+      if (!title) { ui.taskTitle.focus(); return; }
+      if (!dueRaw) { toast('Укажите срок задачи', 'info', 3000); ui.taskDue.focus(); return; }
+      const dueAt = dueRaw.replace('T', ' ').slice(0, 16);
+      addTask(title, dueAt, { journal: true });
+      ui.taskTitle.value = '';
+      ui.taskDue.value = '';
+      renderTasks();
+      renderJournal();
+      updateDataStats();
+      toast('Задача добавлена', 'info', 2500);
+    });
+    ui.taskList.addEventListener('click', (e) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      const toggle = target.closest('[data-toggle-task]');
+      if (toggle) {
+        toggleTaskDone(toggle.dataset.toggleTask);
+        renderTasks();
+        renderJournal();
+        updateDataStats();
+        return;
+      }
+      const del = target.closest('[data-del-task]');
+      if (del) {
+        if (!confirm('Удалить задачу?')) return;
+        const id = del.dataset.delTask;
+        const idx = state.tasks.findIndex((t) => String(t.id) === String(id));
+        if (idx !== -1) {
+          state.tasks.splice(idx, 1);
+          saveState();
+          renderTasks();
+          updateDataStats();
+          toast('Задача удалена', 'info', 2500);
+        }
+      }
+    });
+
+    // Тосты-напоминания
+    ui.toastHost.addEventListener('click', (e) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      if (target.closest('[data-dismiss]')) {
+        const t = target.closest('.toast');
+        if (t) t.remove();
+        return;
+      }
+      const toastEl = target.closest('.toast');
+      if (!toastEl || !toastEl.dataset.taskId) return;
+      const taskId = toastEl.dataset.taskId;
+      if (target.closest('[data-rem-done]')) {
+        markTaskDone(taskId);
+        toastEl.remove();
+        toast('✅ Выполнено! Шкала и Журнал обновились.', 'info', 3500);
+        renderTasks();
+        renderJournal();
+        updateDataStats();
+      } else if (target.closest('[data-rem-snooze]')) {
+        const newDue = plusMinutesDue(SNOOZE_MINUTES);
+        postponeTask(taskId, newDue);
+        toastEl.remove();
+        toast('⏳ Перенёс задачу. Новый срок: ' + fmtDue(newDue), 'info', 4000);
+        renderTasks();
+        renderJournal();
+        updateDataStats();
+      }
+    });
+
+    // Настройки: ключ и модель
+    ui.saveSettingsBtn.addEventListener('click', saveSettings);
+    [ui.apiKeyInput, ui.modelInput].forEach((inp) => inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveSettings(); }
+    }));
+
+    // Настройки: ритуалы
+    const onTimeChange = () => {
+      state.settings.morningTime = ui.morningInput.value || '09:00';
+      state.settings.eveningTime = ui.eveningInput.value || '21:00';
+      saveState();
+      toast('Время ритуалов сохранено', 'info', 2000);
+    };
+    ui.morningInput.addEventListener('change', onTimeChange);
+    ui.eveningInput.addEventListener('change', onTimeChange);
+
+    // Настройки: уведомления
+    ui.notifyBtn.addEventListener('click', async () => {
+      if (!('Notification' in window)) return;
+      try {
+        const res = await Notification.requestPermission();
+        renderNotifyStatus();
+        if (res === 'granted') toast('Уведомления включены', 'info', 2500);
+      } catch (e) {
+        toast('Не удалось запросить разрешение: ' + (e && e.message ? e.message : e), 'error');
+      }
+    });
+    ui.testNotifyBtn.addEventListener('click', () => {
+      if (!('Notification' in window) || Notification.permission !== 'granted') {
+        toast('Сначала разрешите уведомления кнопкой «Разрешить уведомления».', 'info', 3500);
+        return;
+      }
+      systemNotify('Проверка уведомлений', 'Если вы видите это сообщение — уведомления работают.', 'neyromen-test-' + Date.now());
+      toast('Тестовое уведомление отправлено', 'info', 2500);
+    });
+
+    // Настройки: данные
+    ui.exportBtn.addEventListener('click', exportData);
+    ui.importBtn.addEventListener('click', () => ui.importFile.click());
+    ui.importFile.addEventListener('change', async () => {
+      const file = ui.importFile.files && ui.importFile.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        let raw;
+        try { raw = JSON.parse(text); } catch (e) { throw new Error('файл не является корректным JSON'); }
+        if (!raw || typeof raw !== 'object' || (!Array.isArray(raw.journal) && !Array.isArray(raw.tasks) && !Array.isArray(raw.messages) && !Array.isArray(raw.energyLog))) {
+          throw new Error('в файле нет данных помощника (journal / tasks / messages)');
+        }
+        const jn = Array.isArray(raw.journal) ? raw.journal.length : 0;
+        const tn = Array.isArray(raw.tasks) ? raw.tasks.length : 0;
+        const mn = Array.isArray(raw.messages) ? raw.messages.length : 0;
+        const ok = confirm(
+          `Импортировать данные?\n\nЗаписей журнала: ${jn}\nЗадач: ${tn}\nСообщений: ${mn}\n\n` +
+          'Текущие журнал, задачи, чат и замеры энергии будут заменены. Ключ API и настройки останутся.'
+        );
+        if (!ok) return;
+        applyImport(raw);
+        toast('Данные импортированы', 'info', 3000);
+      } catch (err) {
+        toast('Не удалось импортировать: ' + ((err && err.message) ? err.message : String(err)), 'error', 7000);
+      } finally {
+        ui.importFile.value = '';
+      }
+    });
+    ui.clearChatBtn.addEventListener('click', () => {
+      if (!confirm('Очистить историю чата? Журнал и задачи останутся.')) return;
+      state.messages = [];
+      saveState();
+      renderChat();
+      updateDataStats();
+      toast('История чата очищена', 'info', 2500);
+    });
+    ui.resetDataBtn.addEventListener('click', () => {
+      if (!confirm('Сбросить все данные помощника?\n\nЖурнал, задачи, замеры энергии и история чата будут удалены без возможности восстановления.')) return;
+      if (!confirm('Точно сбросить? Это действие нельзя отменить.')) return;
+      resetData();
+      toast('Данные сброшены. Ключ и настройки сохранены.', 'info', 3500);
+    });
+
+    // Синхронизация между вкладками браузера
+    window.addEventListener('storage', (e) => {
+      if (e.key !== LS_KEY) return;
+      state = loadState();
+      renderAll();
+      loadSettingsUI();
+      buildEnergyGrid();
+    });
+  }
+
+  function addManualEntry() {
+    const text = ui.newEntryText.value.trim();
+    if (!text) { ui.newEntryText.focus(); return; }
+    const type = ui.newEntryType.value === 'inbox' ? 'inbox' : 'diary';
+    const cat = type === 'inbox' ? (ui.newEntryCat.value.trim() || 'Общее') : '';
+    addJournalEntry(text, type, cat);
+    ui.newEntryText.value = '';
+    ui.newEntryCat.value = '';
+    renderJournal();
+    updateDataStats();
+    toast('Запись добавлена', 'info', 2500);
+  }
+
+  function saveSettings() {
+    state.settings.apiKey = ui.apiKeyInput.value.trim();
+    state.settings.model = ui.modelInput.value.trim() || DEFAULT_MODEL;
+    ui.modelInput.value = state.settings.model;
+    saveState();
+    ui.saveStatus.textContent = 'Сохранено ✓';
+    setTimeout(() => {
+      if (ui.saveStatus.textContent === 'Сохранено ✓') ui.saveStatus.textContent = '';
+    }, 2500);
+    renderChat();
+    toast('Настройки сохранены', 'info', 2500);
+  }
+
+  /* ======================= СТАРТ ======================= */
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((e) => {
+        console.warn('Service Worker не зарегистрирован:', e);
+      });
+    });
+  }
+
+  function init() {
+    bindEvents();
+    loadSettingsUI();
+    renderAll();
+    buildEnergyGrid();
+
+    const h = location.hash.slice(1);
+    activateTab(['chat', 'journal', 'tasks', 'settings'].includes(h) ? h : 'chat', { updateHash: false });
+
+    registerServiceWorker();
+
+    // Проверяем напоминания и ритуалы сразу после загрузки и далее каждые 30 секунд
+    setTimeout(tick, 800);
+    setInterval(tick, 30000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) tick();
+    });
+  }
+
+  init();
+})();
