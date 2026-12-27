@@ -1278,3 +1278,8 @@ button.chip:hover { border-color: var(--line-strong); color: var(--text); }
   max-height: 320px;
   overflow: auto;
 }
+
+/* Ссылка на страницу помощника остаётся видимой на мобильных */
+@media (max-width: 760px) {
+  .topbar-nav .ghost-link.ghost-link-assistant { display: inline-flex; }
+}

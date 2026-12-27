@@ -1,0 +1,20 @@
+{
+  "name": "Помощник Иванов НейроМен",
+  "short_name": "НейроМен",
+  "description": "Личный помощник: Зеркало, Стратег-Навигатор, Журнал и Парковка идей, задачи и чек-ин энергии.",
+  "lang": "ru",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0a0b0e",
+  "theme_color": "#0a0b0e",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Журнал", "url": "./#journal" },
+    { "name": "Задачи", "url": "./#tasks" }
+  ]
+}

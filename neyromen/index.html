@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Помощник Иванов НейроМен</title>
+<meta name="description" content="Личный помощник: Зеркало, Стратег-Навигатор, Журнал и Парковка идей, Календарь задач и чек-ин энергии. Работает в браузере, данные хранятся локально.">
+<meta name="theme-color" content="#0a0b0e">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <a class="wordmark" href="../">
+    <span class="wordmark-dot"></span>
+    <span>Комната</span>
+  </a>
+  <nav class="topbar-nav">
+    <a class="ghost-link" href="../">← На главную</a>
+  </nav>
+</header>
+
+<main class="app">
+
+  <div class="app-head">
+    <div class="app-title">
+      <h1>Помощник <span>Иванов НейроМен</span></h1>
+      <p class="app-sub">Зеркало · Стратег-Навигатор · Журнал · Парковка идей · Задачи</p>
+    </div>
+    <button class="energy-pill" id="energyPill" type="button" title="Чек-ин энергии">
+      <span class="energy-bolt" aria-hidden="true">⚡</span>
+      <span id="energyPillText">Энергия: —</span>
+    </button>
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="Разделы помощника">
+    <button class="tab active" role="tab" data-tab="chat" aria-selected="true">💬 Помощник</button>
+    <button class="tab" role="tab" data-tab="journal" aria-selected="false">📓 Журнал</button>
+    <button class="tab" role="tab" data-tab="tasks" aria-selected="false">📅 Задачи</button>
+    <button class="tab" role="tab" data-tab="settings" aria-selected="false">⚙️ Настройки</button>
+  </nav>
+
+  <!-- ============ ЧАТ ============ -->
+  <section class="view" id="view-chat" data-view="chat">
+    <div class="mode-bar">
+      <div class="modes" role="group" aria-label="Режим помощника">
+        <button class="mode-btn" type="button" data-mode="mirror">🪞 Зеркало</button>
+        <button class="mode-btn" type="button" data-mode="strategist_navigator">🧭 Стратег-Навигатор</button>
+        <button class="mode-btn" type="button" data-mode="journal">✍️ В журнал / Парковка</button>
+      </div>
+      <p class="mode-desc" id="modeDesc"></p>
+    </div>
+
+    <div class="chat-shell">
+      <div class="chat-log" id="chatLog" aria-live="polite"></div>
+      <div class="chat-compose">
+        <button class="icon-btn" id="micBtn" type="button" title="Голосовой ввод" aria-label="Голосовой ввод">🎤</button>
+        <textarea id="chatInput" rows="1" placeholder="Напиши сообщение..." aria-label="Сообщение"></textarea>
+        <button class="primary send-btn" id="sendBtn" type="button">Отправить</button>
+      </div>
+      <p class="chat-hint">Enter — отправить, Shift+Enter — новая строка. Ответы генерирует Google Gemini; ключ хранится только в этом браузере.</p>
+    </div>
+  </section>
+
+  <!-- ============ ЖУРНАЛ ============ -->
+  <section class="view" id="view-journal" data-view="journal" hidden>
+    <div class="seg-row" id="journalTabs" role="tablist" aria-label="Тип записей">
+      <button class="seg active" type="button" data-jtype="all">Все записи</button>
+      <button class="seg" type="button" data-jtype="diary">📝 Дневник</button>
+      <button class="seg" type="button" data-jtype="inbox">💡 Парковка идей</button>
+    </div>
+
+    <div class="cat-bar" id="catBar" hidden></div>
+
+    <div class="add-row">
+      <input type="text" id="newEntryText" placeholder="Быстро добавить запись или идею..." aria-label="Текст записи">
+      <select id="newEntryType" aria-label="Тип записи">
+        <option value="diary">В дневник</option>
+        <option value="inbox">В парковку</option>
+      </select>
+      <input type="text" id="newEntryCat" placeholder="Раздел (напр. Шутки)" hidden aria-label="Раздел">
+      <button class="primary" id="addEntryBtn" type="button">Добавить</button>
+    </div>
+
+    <div class="search-row">
+      <input type="text" id="journalSearch" placeholder="Поиск по записям..." aria-label="Поиск по записям">
+    </div>
+
+    <div id="journalList" class="list"></div>
+  </section>
+
+  <!-- ============ ЗАДАЧИ ============ -->
+  <section class="view" id="view-tasks" data-view="tasks" hidden>
+    <div class="progress-card">
+      <div class="progress-top">
+        <strong>Шкала выполнения задач</strong>
+        <span id="taskProgressText">0% (0 из 0)</span>
+      </div>
+      <div class="bar-bg"><div class="bar-fill" id="taskProgressBar" style="width:0%"></div></div>
+    </div>
+
+    <form class="add-row" id="taskAddForm" autocomplete="off">
+      <input type="text" id="taskTitle" placeholder="Новая задача..." aria-label="Название задачи" required>
+      <input type="datetime-local" id="taskDue" aria-label="Срок" required>
+      <button class="primary" type="submit">Добавить</button>
+    </form>
+
+    <div id="taskList" class="list"></div>
+  </section>
+
+  <!-- ============ НАСТРОЙКИ ============ -->
+  <section class="view" id="view-settings" data-view="settings" hidden>
+
+    <div class="card settings-card">
+      <h2>🔑 Gemini API</h2>
+      <p class="muted">Нужен для ответов помощника. Ключ хранится только в этом браузере (localStorage) и отправляется напрямую в Google Gemini API. В исходном коде сайта его нет — на другом устройстве ключ нужно вставить один раз заново.</p>
+      <div class="field-row">
+        <input type="password" id="apiKeyInput" placeholder="AIza..." autocomplete="off" spellcheck="false" aria-label="Ключ Gemini API">
+        <button class="primary" id="saveSettingsBtn" type="button">Сохранить</button>
+      </div>
+      <div class="field-row">
+        <label class="field-label" for="modelInput">Модель</label>
+        <input type="text" id="modelInput" placeholder="gemini-3.5-flash-lite" autocomplete="off" spellcheck="false" aria-label="Модель Gemini">
+      </div>
+      <p class="hint">Получить ключ: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Ключ даёт доступ к вашему лимиту Gemini — не публикуйте его.</p>
+      <p class="hint" id="saveStatus" role="status"></p>
+    </div>
+
+    <div class="card settings-card">
+      <h2>⏰ Ритуалы и напоминания</h2>
+      <p class="muted">Утренний брифинг и вечернее закрытие дня показываются, пока страница открыта (или установлена как приложение). Напоминание о задаче срабатывает за час до срока, если вкладка открыта. Для системных уведомлений разрешите их в браузере.</p>
+      <div class="field-row times-row">
+        <label class="field-label" for="morningInput">Утро</label>
+        <input type="time" id="morningInput" aria-label="Время утреннего брифинга">
+        <label class="field-label" for="eveningInput">Вечер</label>
+        <input type="time" id="eveningInput" aria-label="Время вечернего ритуала">
+      </div>
+      <div class="field-row">
+        <button class="btn-ghost" id="notifyBtn" type="button">🔔 Разрешить уведомления</button>
+        <button class="btn-ghost" id="testNotifyBtn" type="button">Проверить уведомление</button>
+      </div>
+      <p class="hint" id="notifyStatus"></p>
+    </div>
+
+    <div class="card settings-card">
+      <h2>💾 Данные</h2>
+      <p class="muted" id="dataStats"></p>
+      <p class="muted">Всё хранится локально в этом браузере. Чтобы перенести записи на другое устройство или сохранить копию — выгрузите файл и импортируйте его в настройках там.</p>
+      <div class="field-row">
+        <button class="btn-ghost" id="exportBtn" type="button">⬇️ Выгрузить копию (JSON)</button>
+        <button class="btn-ghost" id="importBtn" type="button">⬆️ Импортировать из файла</button>
+        <input type="file" id="importFile" accept="application/json,.json" hidden>
+      </div>
+      <div class="field-row">
+        <button class="btn-ghost" id="clearChatBtn" type="button">🧹 Очистить историю чата</button>
+        <button class="btn-danger" id="resetDataBtn" type="button">🗑 Сбросить все данные</button>
+      </div>
+      <p class="hint">Сброс удаляет журнал, задачи, замеры энергии и чат, но оставляет ключ и настройки.</p>
+    </div>
+
+    <div class="card settings-card">
+      <h2>ℹ️ Как это работает</h2>
+      <p class="muted">Это веб-версия помощника «Иванов НейроМен», полностью работающая на стороне браузера: без собственного сервера и без постоянно включённого компьютера. Страница — статическая (её можно открыть даже без интернета из кэша), данные лежат в localStorage, а ответы генерирует Google Gemini по вашему ключу. Telegram-бот и локальный «Журнал» можно продолжать использовать отдельно — это независимые копии.</p>
+      <p class="hint">Версия веб-страницы: 1.0 · <a href="../">← Комната</a></p>
+    </div>
+
+  </section>
+</main>
+
+<!-- ============ ДИАЛОГ ЭНЕРГИИ ============ -->
+<dialog class="dialog" id="energyDialog" aria-labelledby="energyDialogTitle">
+  <h3 id="energyDialogTitle">⚡ Чек-ин энергии</h3>
+  <p class="muted">Как сейчас оцениваешь свой уровень энергии от 1 до 10?</p>
+  <div class="energy-grid" id="energyGrid"></div>
+  <div class="dialog-foot">
+    <button class="btn-ghost small" id="energyCancelBtn" type="button">Отмена</button>
+  </div>
+</dialog>
+
+<div class="toast-host" id="toastHost" aria-live="assertive"></div>
+
+<script src="app.js" defer></script>
+</body>
+</html>
