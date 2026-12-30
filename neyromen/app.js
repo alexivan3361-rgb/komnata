@@ -301,8 +301,14 @@
     return data;
   }
 
-  function applyCloudState(cloud) {
-    if (!cloud) return;
+  let cloudSignature = '';
+
+  function cloudSig(ns) {
+    return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.energyLog, ns.ritualsLog]);
+  }
+
+  function applyCloudState(cloud, { skipIfSame = false } = {}) {
+    if (!cloud) return false;
     const ns = normalizeState({
       user: cloud.user,
       messages: cloud.messages,
@@ -311,6 +317,9 @@
       energyLog: cloud.energyLog,
       ritualsLog: cloud.ritualsLog
     });
+    const sig = cloudSig(ns);
+    if (skipIfSame && sig === cloudSignature) return false;
+    cloudSignature = sig;
     state.user = ns.user;
     state.messages = ns.messages;
     state.journal = ns.journal;
@@ -320,6 +329,7 @@
     saveState();
     renderAll();
     buildEnergyGrid();
+    return true;
   }
 
   let syncStatusOk = null;
@@ -342,7 +352,9 @@
     try {
       const data = await syncApi('GET', '/api/state');
       syncStatusOk = true;
-      applyCloudState(data.state);
+      // При фоновом опросе не перерисовываем страницу, если в облаке ничего не изменилось
+      // (чтобы не сбрасывать прокрутку чата и выделенный текст)
+      applyCloudState(data.state, { skipIfSame: true });
       renderSyncStatus();
       return true;
     } catch (e) {
