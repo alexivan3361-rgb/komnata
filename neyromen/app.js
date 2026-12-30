@@ -17,6 +17,7 @@
   const MAX_HISTORY_SENT = 8;
   const MAX_STORED_MESSAGES = 400;
   const SNOOZE_MINUTES = 65; // «+1 час» с запасом 5 мин, чтобы напоминание не сработало мгновенно
+  const DEFAULT_SYNC_URL = 'https://bot.generalskay.site';
 
   const BOT_NAME = 'Помощник Иванов НейроМен';
 
@@ -156,7 +157,7 @@
   function defaultState() {
     return {
       version: 1,
-      settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00' },
+      settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00', syncUrl: '', syncToken: '' },
       user: { mode: 'mirror', energy: null },
       messages: [],
       journal: [],
@@ -209,7 +210,9 @@
       apiKey: str(rs.apiKey).trim(),
       model: str(rs.model).trim() || DEFAULT_MODEL,
       morningTime: /^\d{2}:\d{2}$/.test(str(rs.morningTime)) ? rs.morningTime : d.settings.morningTime,
-      eveningTime: /^\d{2}:\d{2}$/.test(str(rs.eveningTime)) ? rs.eveningTime : d.settings.eveningTime
+      eveningTime: /^\d{2}:\d{2}$/.test(str(rs.eveningTime)) ? rs.eveningTime : d.settings.eveningTime,
+      syncUrl: str(rs.syncUrl).trim(),
+      syncToken: str(rs.syncToken).trim()
     };
 
     let energy = ru.energy;
@@ -262,6 +265,91 @@
   function trimMessages() {
     if (state.messages.length > MAX_STORED_MESSAGES) {
       state.messages = state.messages.slice(-MAX_STORED_MESSAGES);
+    }
+  }
+
+  /* ======================= СИНХРОНИЗАЦИЯ С TELEGRAM-БОТОМ ======================= */
+
+  function syncEnabled() {
+    return !!(state.settings.syncToken && state.settings.syncToken.trim());
+  }
+
+  function syncBase() {
+    return (str(state.settings.syncUrl).trim() || DEFAULT_SYNC_URL).replace(/\/+$/, '') || DEFAULT_SYNC_URL;
+  }
+
+  async function syncApi(method, path, body) {
+    const headers = { 'X-Sync-Token': state.settings.syncToken.trim() };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let res;
+    try {
+      res = await fetch(syncBase() + path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        cache: 'no-store'
+      });
+    } catch (e) {
+      throw new Error('нет связи с облаком (' + ((e && e.message) || 'сеть недоступна') + ')');
+    }
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok || !data || data.ok === false) {
+      if (res.status === 401) throw new Error('неверный токен синхронизации');
+      throw new Error((data && data.error) || ('HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function applyCloudState(cloud) {
+    if (!cloud) return;
+    const ns = normalizeState({
+      user: cloud.user,
+      messages: cloud.messages,
+      journal: cloud.journal,
+      tasks: cloud.tasks,
+      energyLog: cloud.energyLog,
+      ritualsLog: cloud.ritualsLog
+    });
+    state.user = ns.user;
+    state.messages = ns.messages;
+    state.journal = ns.journal;
+    state.tasks = ns.tasks;
+    state.energyLog = ns.energyLog;
+    state.ritualsLog = ns.ritualsLog;
+    saveState();
+    renderAll();
+    buildEnergyGrid();
+  }
+
+  let syncStatusOk = null;
+
+  function renderSyncStatus() {
+    if (!ui.syncStatus) return;
+    if (!syncEnabled()) {
+      ui.syncStatus.textContent = 'Синхронизация не подключена — данные хранятся только в этом браузере.';
+    } else if (syncStatusOk === true) {
+      ui.syncStatus.textContent = 'Подключена ✓ Журнал, задачи, энергия и чат — общие с Telegram-ботом (' + syncBase() + ').';
+    } else if (syncStatusOk === false) {
+      ui.syncStatus.textContent = 'Не удалось связаться с облаком (' + syncBase() + '). Проверьте адрес и токен синхронизации.';
+    } else {
+      ui.syncStatus.textContent = 'Подключена: ' + syncBase() + '. Загружаю данные…';
+    }
+  }
+
+  async function refreshFromCloud({ silent = true } = {}) {
+    if (!syncEnabled()) return false;
+    try {
+      const data = await syncApi('GET', '/api/state');
+      syncStatusOk = true;
+      applyCloudState(data.state);
+      renderSyncStatus();
+      return true;
+    } catch (e) {
+      syncStatusOk = false;
+      renderSyncStatus();
+      if (!silent) toast('Синхронизация недоступна: ' + ((e && e.message) || e), 'error', 6000);
+      return false;
     }
   }
 
@@ -354,6 +442,12 @@
 
   function logEnergy(value) {
     const n = Math.min(10, Math.max(1, Math.round(Number(value) || 0)));
+    if (syncEnabled()) {
+      syncApi('POST', '/api/energy', { value: n })
+        .then((d) => applyCloudState(d.state))
+        .catch((e) => toast('Не удалось сохранить энергию: ' + ((e && e.message) || e), 'error', 5000));
+      return;
+    }
     state.user.energy = n;
     state.energyLog.push({ id: newId(state.energyLog), energy: n, createdAt: new Date().toISOString() });
     addJournalEntry(`Уровень энергии: ${n}/10`, 'energy', '');
@@ -555,6 +649,10 @@
     saveStatus: $('#saveStatus'),
     morningInput: $('#morningInput'),
     eveningInput: $('#eveningInput'),
+    syncUrlInput: $('#syncUrlInput'),
+    syncTokenInput: $('#syncTokenInput'),
+    syncSaveBtn: $('#syncSaveBtn'),
+    syncStatus: $('#syncStatus'),
     notifyBtn: $('#notifyBtn'),
     testNotifyBtn: $('#testNotifyBtn'),
     notifyStatus: $('#notifyStatus'),
@@ -783,6 +881,9 @@
     ui.modelInput.value = state.settings.model;
     ui.morningInput.value = state.settings.morningTime;
     ui.eveningInput.value = state.settings.eveningTime;
+    if (ui.syncUrlInput) ui.syncUrlInput.value = state.settings.syncUrl || '';
+    if (ui.syncTokenInput) ui.syncTokenInput.value = state.settings.syncToken || '';
+    renderSyncStatus();
     renderNotifyStatus();
     updateDataStats();
   }
@@ -844,6 +945,18 @@
   function setMode(mode) {
     if (!SYSTEM_PROMPTS[mode]) mode = 'mirror';
     const changed = state.user.mode !== mode;
+    if (syncEnabled()) {
+      syncApi('POST', '/api/mode', { mode })
+        .then((d) => {
+          applyCloudState(d.state);
+          if (changed) addNotice(MODE_DESC[mode] || '');
+          renderSyncStatus();
+        })
+        .catch((e) => {
+          toast('Не удалось сменить режим: ' + ((e && e.message) || e), 'error', 5000);
+        });
+      return;
+    }
     state.user.mode = mode;
     saveState();
     renderModeBar();
@@ -853,7 +966,8 @@
   async function sendMessage() {
     const text = ui.chatInput.value.trim();
     if (!text || isBusy) return;
-    if (!state.settings.apiKey.trim()) {
+    const synced = syncEnabled();
+    if (!synced && !state.settings.apiKey.trim()) {
       addNotice('⚠️ Сначала вставьте ключ Gemini API в разделе «⚙️ Настройки» — без него я не смогу ответить. Ключ хранится только в вашем браузере.', 'error');
       activateTab('settings');
       ui.apiKeyInput.focus();
@@ -868,6 +982,16 @@
     renderChat();
 
     try {
+      if (synced) {
+        const data = await syncApi('POST', '/api/chat', { text });
+        pending = { userText: null, typing: false };
+        applyCloudState(data.state);
+        renderChat();
+        renderJournal();
+        renderTasks();
+        updateDataStats();
+        return;
+      }
       const rawReply = await callGemini(text);
       const { cleanText, savedTasks, savedJournal } = extractAndSaveData(rawReply);
 
@@ -1068,6 +1192,7 @@
   }
 
   function tick() {
+    if (syncEnabled()) return; // напоминания и ритуалы при синхронизации отправляет облачный Telegram-бот
     const now = new Date();
     try { checkTaskReminders(now); } catch (e) { console.warn('reminders:', e); }
     try { checkRituals(now); } catch (e) { console.warn('rituals:', e); }
@@ -1244,6 +1369,12 @@
       if (!btn) return;
       if (!confirm('Удалить запись?')) return;
       const id = btn.dataset.delJournal;
+      if (syncEnabled()) {
+        syncApi('DELETE', '/api/journal/' + encodeURIComponent(id))
+          .then((d) => { applyCloudState(d.state); toast('Запись удалена', 'info', 2500); })
+          .catch((err) => toast('Не удалось удалить запись: ' + ((err && err.message) || err), 'error', 5000));
+        return;
+      }
       const idx = state.journal.findIndex((x) => String(x.id) === String(id));
       if (idx !== -1) {
         state.journal.splice(idx, 1);
@@ -1262,9 +1393,15 @@
       if (!title) { ui.taskTitle.focus(); return; }
       if (!dueRaw) { toast('Укажите срок задачи', 'info', 3000); ui.taskDue.focus(); return; }
       const dueAt = dueRaw.replace('T', ' ').slice(0, 16);
-      addTask(title, dueAt, { journal: true });
       ui.taskTitle.value = '';
       ui.taskDue.value = '';
+      if (syncEnabled()) {
+        syncApi('POST', '/api/tasks', { title, dueAt })
+          .then((d) => { applyCloudState(d.state); toast('Задача добавлена', 'info', 2500); })
+          .catch((err) => toast('Не удалось добавить задачу: ' + ((err && err.message) || err), 'error', 5000));
+        return;
+      }
+      addTask(title, dueAt, { journal: true });
       renderTasks();
       renderJournal();
       updateDataStats();
@@ -1275,7 +1412,14 @@
       if (!target) return;
       const toggle = target.closest('[data-toggle-task]');
       if (toggle) {
-        toggleTaskDone(toggle.dataset.toggleTask);
+        const id = toggle.dataset.toggleTask;
+        if (syncEnabled()) {
+          syncApi('POST', `/api/tasks/${encodeURIComponent(id)}/toggle`)
+            .then((d) => applyCloudState(d.state))
+            .catch((err) => toast('Не удалось обновить задачу: ' + ((err && err.message) || err), 'error', 5000));
+          return;
+        }
+        toggleTaskDone(id);
         renderTasks();
         renderJournal();
         updateDataStats();
@@ -1285,6 +1429,12 @@
       if (del) {
         if (!confirm('Удалить задачу?')) return;
         const id = del.dataset.delTask;
+        if (syncEnabled()) {
+          syncApi('DELETE', '/api/tasks/' + encodeURIComponent(id))
+            .then((d) => { applyCloudState(d.state); toast('Задача удалена', 'info', 2500); })
+            .catch((err) => toast('Не удалось удалить задачу: ' + ((err && err.message) || err), 'error', 5000));
+          return;
+        }
         const idx = state.tasks.findIndex((t) => String(t.id) === String(id));
         if (idx !== -1) {
           state.tasks.splice(idx, 1);
@@ -1309,17 +1459,30 @@
       if (!toastEl || !toastEl.dataset.taskId) return;
       const taskId = toastEl.dataset.taskId;
       if (target.closest('[data-rem-done]')) {
-        markTaskDone(taskId);
         toastEl.remove();
+        if (syncEnabled()) {
+          syncApi('POST', `/api/tasks/${encodeURIComponent(taskId)}/done`)
+            .then((d) => applyCloudState(d.state))
+            .catch((err) => toast('Не удалось отметить задачу: ' + ((err && err.message) || err), 'error', 5000));
+          toast('✅ Выполнено! Шкала и Журнал обновились.', 'info', 3500);
+          return;
+        }
+        markTaskDone(taskId);
         toast('✅ Выполнено! Шкала и Журнал обновились.', 'info', 3500);
         renderTasks();
         renderJournal();
         updateDataStats();
       } else if (target.closest('[data-rem-snooze]')) {
         const newDue = plusMinutesDue(SNOOZE_MINUTES);
-        postponeTask(taskId, newDue);
         toastEl.remove();
         toast('⏳ Перенёс задачу. Новый срок: ' + fmtDue(newDue), 'info', 4000);
+        if (syncEnabled()) {
+          syncApi('POST', `/api/tasks/${encodeURIComponent(taskId)}/snooze`)
+            .then((d) => applyCloudState(d.state))
+            .catch((err) => toast('Не удалось перенести задачу: ' + ((err && err.message) || err), 'error', 5000));
+          return;
+        }
+        postponeTask(taskId, newDue);
         renderTasks();
         renderJournal();
         updateDataStats();
@@ -1331,6 +1494,30 @@
     [ui.apiKeyInput, ui.modelInput].forEach((inp) => inp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); saveSettings(); }
     }));
+
+    // Настройки: синхронизация с Telegram-ботом
+    if (ui.syncSaveBtn) {
+      ui.syncSaveBtn.addEventListener('click', async () => {
+        const url = ui.syncUrlInput.value.trim() || DEFAULT_SYNC_URL;
+        const tok = ui.syncTokenInput.value.trim();
+        state.settings.syncUrl = url;
+        state.settings.syncToken = tok;
+        ui.syncUrlInput.value = url;
+        ui.syncTokenInput.value = tok;
+        saveState();
+        syncStatusOk = null;
+        renderSyncStatus();
+        if (!tok) {
+          toast('Синхронизация отключена — данные снова хранятся только в браузере', 'info', 3000);
+          return;
+        }
+        const ok = await refreshFromCloud({ silent: false });
+        if (ok) toast('Синхронизация подключена: журнал, задачи и чат — как в Telegram-боте', 'info', 3500);
+      });
+      [ui.syncUrlInput, ui.syncTokenInput].forEach((inp) => inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); ui.syncSaveBtn.click(); }
+      }));
+    }
 
     // Настройки: ритуалы
     const onTimeChange = () => {
@@ -1380,9 +1567,20 @@
         const mn = Array.isArray(raw.messages) ? raw.messages.length : 0;
         const ok = confirm(
           `Импортировать данные?\n\nЗаписей журнала: ${jn}\nЗадач: ${tn}\nСообщений: ${mn}\n\n` +
-          'Текущие журнал, задачи, чат и замеры энергии будут заменены. Ключ API и настройки останутся.'
+          'Текущие журнал, задачи, чат и замеры энергии будут заменены. Ключ API и настройки останутся.' +
+          (syncEnabled() ? '\n\nВнимание: синхронизация включена — данные заменятся и в Telegram-боте.' : '')
         );
         if (!ok) return;
+        if (syncEnabled()) {
+          try {
+            const d = await syncApi('POST', '/api/import', { state: raw });
+            applyCloudState(d.state);
+            toast('Данные импортированы (в облако Telegram-бота)', 'info', 3000);
+          } catch (err) {
+            toast('Не удалось импортировать: ' + ((err && err.message) ? err.message : String(err)), 'error', 7000);
+          }
+          return;
+        }
         applyImport(raw);
         toast('Данные импортированы', 'info', 3000);
       } catch (err) {
@@ -1392,7 +1590,13 @@
       }
     });
     ui.clearChatBtn.addEventListener('click', () => {
-      if (!confirm('Очистить историю чата? Журнал и задачи останутся.')) return;
+      if (!confirm('Очистить историю чата? Журнал и задачи останутся.' + (syncEnabled() ? '\n\nИстория чата в Telegram-боте тоже очистится.' : ''))) return;
+      if (syncEnabled()) {
+        syncApi('POST', '/api/messages/clear')
+          .then((d) => { applyCloudState(d.state); toast('История чата очищена', 'info', 2500); })
+          .catch((err) => toast('Не удалось очистить чат: ' + ((err && err.message) || err), 'error', 5000));
+        return;
+      }
       state.messages = [];
       saveState();
       renderChat();
@@ -1400,8 +1604,14 @@
       toast('История чата очищена', 'info', 2500);
     });
     ui.resetDataBtn.addEventListener('click', () => {
-      if (!confirm('Сбросить все данные помощника?\n\nЖурнал, задачи, замеры энергии и история чата будут удалены без возможности восстановления.')) return;
+      if (!confirm('Сбросить все данные помощника?\n\nЖурнал, задачи, замеры энергии и история чата будут удалены без возможности восстановления.' + (syncEnabled() ? '\n\nДанные общие с Telegram-ботом — будут удалены и там.' : ''))) return;
       if (!confirm('Точно сбросить? Это действие нельзя отменить.')) return;
+      if (syncEnabled()) {
+        syncApi('POST', '/api/reset')
+          .then((d) => { applyCloudState(d.state); toast('Данные сброшены (в том числе в Telegram-боте). Ключ и настройки сохранены.', 'info', 3500); })
+          .catch((err) => toast('Не удалось сбросить данные: ' + ((err && err.message) || err), 'error', 5000));
+        return;
+      }
       resetData();
       toast('Данные сброшены. Ключ и настройки сохранены.', 'info', 3500);
     });
@@ -1421,9 +1631,15 @@
     if (!text) { ui.newEntryText.focus(); return; }
     const type = ui.newEntryType.value === 'inbox' ? 'inbox' : 'diary';
     const cat = type === 'inbox' ? (ui.newEntryCat.value.trim() || 'Общее') : '';
-    addJournalEntry(text, type, cat);
     ui.newEntryText.value = '';
     ui.newEntryCat.value = '';
+    if (syncEnabled()) {
+      syncApi('POST', '/api/journal', { entryType: type, category: cat, summary: text })
+        .then((d) => { applyCloudState(d.state); toast('Запись добавлена', 'info', 2500); })
+        .catch((err) => toast('Не удалось добавить запись: ' + ((err && err.message) || err), 'error', 5000));
+      return;
+    }
+    addJournalEntry(text, type, cat);
     renderJournal();
     updateDataStats();
     toast('Запись добавлена', 'info', 2500);
@@ -1454,6 +1670,24 @@
   }
 
   function init() {
+    // Автоподключение синхронизации по ссылке: ?sync=<токен> или #sync=<токен>
+    let autoSync = '';
+    try {
+      const sp = new URLSearchParams(location.search);
+      if (sp.get('sync')) autoSync = sp.get('sync').trim();
+      const hm = /^sync=(.+)$/.exec(location.hash.slice(1));
+      if (!autoSync && hm) autoSync = decodeURIComponent(hm[1]).trim();
+    } catch (e) { /* ignore */ }
+    if (autoSync) {
+      state.settings.syncToken = autoSync;
+      if (!state.settings.syncUrl) state.settings.syncUrl = DEFAULT_SYNC_URL;
+      saveState();
+      try {
+        const keepHash = location.hash && !/^#sync=/.test(location.hash) ? location.hash : '';
+        history.replaceState(null, '', location.pathname + keepHash);
+      } catch (e) { /* ignore */ }
+    }
+
     bindEvents();
     loadSettingsUI();
     renderAll();
@@ -1464,11 +1698,21 @@
 
     registerServiceWorker();
 
+    // Если включена синхронизация — подтягиваем данные из облака Telegram-бота
+    if (syncEnabled()) refreshFromCloud({ silent: true });
+
     // Проверяем напоминания и ритуалы сразу после загрузки и далее каждые 30 секунд
     setTimeout(tick, 800);
     setInterval(tick, 30000);
+    // Периодически обновляем данные из облака (пока вкладка открыта)
+    setInterval(() => {
+      if (syncEnabled() && !document.hidden && !isBusy) refreshFromCloud({ silent: true });
+    }, 20000);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) tick();
+      if (!document.hidden) {
+        if (syncEnabled()) refreshFromCloud({ silent: true });
+        tick();
+      }
     });
   }
 
