@@ -116,7 +116,7 @@
 
     <div class="card settings-card">
       <h2>🔑 Gemini API</h2>
-      <p class="muted">Нужен для ответов помощника. Ключ хранится только в этом браузере (localStorage) и отправляется напрямую в Google Gemini API. В исходном коде сайта его нет — на другом устройстве ключ нужно вставить один раз заново.</p>
+      <p class="muted">Нужен для ответов помощника в автономном режиме (без синхронизации). Ключ хранится только в этом браузере (localStorage) и отправляется напрямую в Google Gemini API. В исходном коде сайта его нет. Если подключена синхронизация с Telegram-ботом (раздел ниже), ключ здесь не нужен — отвечает облачный помощник.</p>
       <div class="field-row">
         <input type="password" id="apiKeyInput" placeholder="AIza..." autocomplete="off" spellcheck="false" aria-label="Ключ Gemini API">
         <button class="primary" id="saveSettingsBtn" type="button">Сохранить</button>
@@ -127,6 +127,21 @@
       </div>
       <p class="hint">Получить ключ: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. Ключ даёт доступ к вашему лимиту Gemini — не публикуйте его.</p>
       <p class="hint" id="saveStatus" role="status"></p>
+    </div>
+
+    <div class="card settings-card">
+      <h2>🔄 Синхронизация с Telegram-ботом</h2>
+      <p class="muted">Сделайте журнал, задачи, энергию и историю чата общими с Telegram-ботом @my_BossAIbot: записи с сайта появятся в боте, а то, что бот сохранил в Telegram, появится здесь. При включённой синхронизации ответы даёт облачный помощник (ключ Gemini на странице не нужен), а напоминания и ритуалы приходят в Telegram. Данные хранятся в облаке (Cloudflare) и доступны без включённого компьютера.</p>
+      <div class="field-row">
+        <label class="field-label" for="syncUrlInput">Адрес</label>
+        <input type="text" id="syncUrlInput" placeholder="https://bot.generalskay.site" autocomplete="off" spellcheck="false" aria-label="Адрес синхронизации">
+      </div>
+      <div class="field-row">
+        <label class="field-label" for="syncTokenInput">Токен</label>
+        <input type="password" id="syncTokenInput" placeholder="токен синхронизации" autocomplete="off" spellcheck="false" aria-label="Токен синхронизации">
+        <button class="primary" id="syncSaveBtn" type="button">Подключить</button>
+      </div>
+      <p class="hint" id="syncStatus" role="status"></p>
     </div>
 
     <div class="card settings-card">
@@ -148,7 +163,7 @@
     <div class="card settings-card">
       <h2>💾 Данные</h2>
       <p class="muted" id="dataStats"></p>
-      <p class="muted">Всё хранится локально в этом браузере. Чтобы перенести записи на другое устройство или сохранить копию — выгрузите файл и импортируйте его в настройках там.</p>
+      <p class="muted">Без синхронизации всё хранится локально в этом браузере, и перенести записи на другое устройство можно через файл. С включённой синхронизацией данные хранятся в облаке Telegram-бота — они доступны с любого устройства и без включённого компьютера.</p>
       <div class="field-row">
         <button class="btn-ghost" id="exportBtn" type="button">⬇️ Выгрузить копию (JSON)</button>
         <button class="btn-ghost" id="importBtn" type="button">⬆️ Импортировать из файла</button>
@@ -163,8 +178,8 @@
 
     <div class="card settings-card">
       <h2>ℹ️ Как это работает</h2>
-      <p class="muted">Это веб-версия помощника «Иванов НейроМен», полностью работающая на стороне браузера: без собственного сервера и без постоянно включённого компьютера. Страница — статическая (её можно открыть даже без интернета из кэша), данные лежат в localStorage, а ответы генерирует Google Gemini по вашему ключу. Telegram-бот и локальный «Журнал» можно продолжать использовать отдельно — это независимые копии.</p>
-      <p class="hint">Версия веб-страницы: 1.0 · <a href="../">← Комната</a></p>
+      <p class="muted">Это веб-версия помощника «Иванов НейроМен». Без синхронизации страница полностью работает в браузере: данные лежат в localStorage, ответы генерирует Google Gemini по вашему ключу. Если подключить синхронизацию с Telegram-ботом (раздел выше), страница использует облачное хранилище и облачного помощника — тот же журнал, задачи и чат, что и в Telegram @my_BossAIbot, без включённого компьютера.</p>
+      <p class="hint">Версия веб-страницы: 1.1 · <a href="../">← Комната</a></p>
     </div>
 
   </section>

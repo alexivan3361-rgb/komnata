@@ -2,7 +2,7 @@
    Кэширует оболочку приложения, чтобы страница открывалась офлайн.
    Запросы к Gemini API (другой домен) идут напрямую в сеть. */
 
-const CACHE = 'neyromen-shell-v1';
+const CACHE = 'neyromen-shell-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -17,7 +17,9 @@ const ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE)
-      .then((cache) => cache.addAll(ASSETS))
+      // cache: 'reload' — берём файлы из сети в обход HTTP-кэша браузера,
+      // иначе после обновления сайта в новый кэш может попасть старая версия
+      .then((cache) => cache.addAll(ASSETS.map((u) => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
