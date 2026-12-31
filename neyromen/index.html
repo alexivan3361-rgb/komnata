@@ -10,8 +10,36 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="app.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 </head>
 <body>
+
+<!-- ============ ЭКРАН БЛОКИРОВКИ (PIN) ============ -->
+<div class="lock-screen" id="lockScreen" hidden>
+  <div class="lock-card" id="lockCard" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
+    <div class="lock-emblem" aria-hidden="true">✦</div>
+    <h2 class="lock-title" id="lockTitle">Помощник <span>Иванов НейроМен</span></h2>
+    <p class="lock-sub">Введите PIN-код</p>
+    <div class="lock-dots" id="lockDots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <div class="lock-pad" id="lockPad">
+      <button type="button" data-pin="1">1</button>
+      <button type="button" data-pin="2">2</button>
+      <button type="button" data-pin="3">3</button>
+      <button type="button" data-pin="4">4</button>
+      <button type="button" data-pin="5">5</button>
+      <button type="button" data-pin="6">6</button>
+      <button type="button" data-pin="7">7</button>
+      <button type="button" data-pin="8">8</button>
+      <button type="button" data-pin="9">9</button>
+      <button type="button" class="lock-del" data-pin="del" aria-label="Стереть">⌫</button>
+      <button type="button" data-pin="0">0</button>
+      <button type="button" class="lock-hintkey" disabled aria-hidden="true">·</button>
+    </div>
+    <p class="lock-error" id="lockError" role="alert"></p>
+  </div>
+</div>
 
 <header class="topbar">
   <a class="wordmark" href="../">
@@ -20,6 +48,7 @@
   </a>
   <nav class="topbar-nav">
     <a class="ghost-link" href="../">← На главную</a>
+    <button class="ghost-link lock-btn" id="lockBtn" type="button" title="Заблокировать страницу" aria-label="Заблокировать страницу">🔒</button>
   </nav>
 </header>
 
@@ -145,6 +174,17 @@
     </div>
 
     <div class="card settings-card">
+      <h2>🔒 PIN-код</h2>
+      <p class="muted">Помощник спрашивает PIN-код при открытии страницы на этом устройстве (по умолчанию 3361). Это простая защита от посторонних глаз в браузере — данные в облаке она не шифрует. Оставьте поле пустым и сохраните, чтобы отключить PIN.</p>
+      <div class="field-row">
+        <label class="field-label" for="pinInput">PIN</label>
+        <input type="password" id="pinInput" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="например, 3361" aria-label="PIN-код">
+        <button class="primary" id="savePinBtn" type="button">Сохранить PIN</button>
+      </div>
+      <p class="hint" id="pinStatus"></p>
+    </div>
+
+    <div class="card settings-card">
       <h2>⏰ Ритуалы и напоминания</h2>
       <p class="muted">Утренний брифинг и вечернее закрытие дня показываются, пока страница открыта (или установлена как приложение). Напоминание о задаче срабатывает за час до срока, если вкладка открыта. Для системных уведомлений разрешите их в браузере.</p>
       <div class="field-row times-row">
@@ -179,7 +219,7 @@
     <div class="card settings-card">
       <h2>ℹ️ Как это работает</h2>
       <p class="muted">Это веб-версия помощника «Иванов НейроМен». Без синхронизации страница полностью работает в браузере: данные лежат в localStorage, ответы генерирует Google Gemini по вашему ключу. Если подключить синхронизацию с Telegram-ботом (раздел выше), страница использует облачное хранилище и облачного помощника — тот же журнал, задачи и чат, что и в Telegram @my_BossAIbot, без включённого компьютера.</p>
-      <p class="hint">Версия веб-страницы: 1.1 · <a href="../">← Комната</a></p>
+      <p class="hint">Версия веб-страницы: 1.2 · дневник-блокнот с рисованием · <a href="../">← Комната</a></p>
     </div>
 
   </section>

@@ -18,6 +18,15 @@
   const MAX_STORED_MESSAGES = 400;
   const SNOOZE_MINUTES = 65; // «+1 час» с запасом 5 мин, чтобы напоминание не сработало мгновенно
   const DEFAULT_SYNC_URL = 'https://bot.generalskay.site';
+  const DEFAULT_PIN = '3361';
+  const SESSION_UNLOCK_KEY = 'neyromen.unlocked';
+  const MONTHS_RU = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+  const WEEKDAYS_RU = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'];
+  const NOTE_INKS = [
+    { color: '#23304d', label: 'Тёмные чернила' },
+    { color: '#1d4e9e', label: 'Синие чернила' },
+    { color: '#9c2233', label: 'Красные чернила' }
+  ];
 
   const BOT_NAME = 'Помощник Иванов НейроМен';
 
@@ -152,12 +161,48 @@
   function asArray(v) { return Array.isArray(v) ? v : []; }
   function str(v) { return v == null ? '' : String(v); }
 
+  function clamp01(n) {
+    const x = Number(n);
+    return Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0;
+  }
+
+  function normalizeDrawing(d) {
+    if (!d || typeof d !== 'object' || !Array.isArray(d.strokes)) return null;
+    const strokes = [];
+    for (const s of d.strokes) {
+      if (!s || !Array.isArray(s.pts)) continue;
+      const pts = [];
+      for (const p of s.pts) {
+        if (!Array.isArray(p) || p.length < 2) continue;
+        if (!Number.isFinite(Number(p[0])) || !Number.isFinite(Number(p[1]))) continue;
+        pts.push([clamp01(p[0]), clamp01(p[1])]);
+      }
+      if (!pts.length) continue;
+      strokes.push({
+        color: str(s.color) || NOTE_INKS[0].color,
+        w: Math.min(0.05, Math.max(0.0008, Number(s.w) || 0.0035)),
+        erase: !!s.erase,
+        pts
+      });
+    }
+    return strokes.length ? { strokes } : null;
+  }
+
+  function diaryDateInfo(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return { main: '—', weekday: '' };
+    return {
+      main: `${d.getDate()} ${MONTHS_RU[d.getMonth()]} ${d.getFullYear()}`,
+      weekday: WEEKDAYS_RU[d.getDay()]
+    };
+  }
+
   /* ======================= СОСТОЯНИЕ ======================= */
 
   function defaultState() {
     return {
       version: 1,
-      settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00', syncUrl: '', syncToken: '' },
+      settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00', syncUrl: '', syncToken: '', pin: DEFAULT_PIN },
       user: { mode: 'mirror', energy: null },
       messages: [],
       journal: [],
@@ -173,6 +218,8 @@
       entryType: str(e && (e.entryType || e.entry_type)) || 'diary',
       category: str(e && e.category).trim(),
       summary: str(e && e.summary),
+      margin: str(e && e.margin),
+      drawing: normalizeDrawing(e && e.drawing),
       isArchived: !!(e && (e.isArchived ?? e.is_archived)),
       createdAt: (e && (e.createdAt || e.created_at)) || new Date().toISOString()
     };
@@ -212,7 +259,8 @@
       morningTime: /^\d{2}:\d{2}$/.test(str(rs.morningTime)) ? rs.morningTime : d.settings.morningTime,
       eveningTime: /^\d{2}:\d{2}$/.test(str(rs.eveningTime)) ? rs.eveningTime : d.settings.eveningTime,
       syncUrl: str(rs.syncUrl).trim(),
-      syncToken: str(rs.syncToken).trim()
+      syncToken: str(rs.syncToken).trim(),
+      pin: rs.pin === undefined ? DEFAULT_PIN : str(rs.pin).replace(/\D/g, '').slice(0, 8)
     };
 
     let energy = ru.energy;
@@ -307,7 +355,7 @@
     return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.energyLog, ns.ritualsLog]);
   }
 
-  function applyCloudState(cloud, { skipIfSame = false } = {}) {
+  function applyCloudState(cloud, { skipIfSame = false, skipJournalRender = false } = {}) {
     if (!cloud) return false;
     const ns = normalizeState({
       user: cloud.user,
@@ -320,14 +368,31 @@
     const sig = cloudSig(ns);
     if (skipIfSame && sig === cloudSignature) return false;
     cloudSignature = sig;
+    const keepMeta = {};
+    for (const k of nbDirty) {
+      const cur = state.journal.find((x) => String(x.id) === k);
+      if (cur) keepMeta[k] = { margin: cur.margin || '', drawing: cur.drawing || null };
+    }
     state.user = ns.user;
     state.messages = ns.messages;
     state.journal = ns.journal;
+    for (const k in keepMeta) {
+      const ent = state.journal.find((x) => String(x.id) === k);
+      if (ent) { ent.margin = keepMeta[k].margin; ent.drawing = keepMeta[k].drawing; }
+    }
     state.tasks = ns.tasks;
     state.energyLog = ns.energyLog;
     state.ritualsLog = ns.ritualsLog;
     saveState();
-    renderAll();
+    if (skipJournalRender) {
+      renderEnergyPill();
+      renderModeBar();
+      renderChat();
+      renderTasks();
+      updateDataStats();
+    } else {
+      renderAll();
+    }
     buildEnergyGrid();
     return true;
   }
@@ -385,6 +450,8 @@
       entryType,
       category: str(category).trim(),
       summary: str(summary).trim(),
+      margin: '',
+      drawing: null,
       isArchived: false,
       createdAt: createdAt || new Date().toISOString()
     };
@@ -471,6 +538,30 @@
 
   /* ======================= ПРОМПТ И GEMINI ======================= */
 
+  function buildTodayDigest() {
+    const today = localDateStr(new Date());
+    const dayOf = (iso) => {
+      const t = new Date(iso);
+      return isNaN(t.getTime()) ? '' : localDateStr(t);
+    };
+    const lines = [];
+    const cur = state.user.energy ? `${state.user.energy}/10` : 'не указан';
+    const eToday = state.energyLog.filter((e) => dayOf(e.createdAt) === today);
+    lines.push(`- Энергия: ${cur}${eToday.length ? '; замеры за сегодня: ' + eToday.map((e) => `${e.energy}/10 (${fmtTime(e.createdAt)})`).join(', ') : ''}.`);
+    const todayTasks = state.tasks.filter((t) => String(t.dueAt || '').startsWith(today));
+    if (todayTasks.length) lines.push('- Задачи на сегодня: ' + todayTasks.map((t) => `«${t.title}» — ${t.isDone ? 'выполнено' : 'не выполнено'}`).join('; ') + '.');
+    const doneToday = state.journal.filter((e) => e.entryType === 'task_done' && dayOf(e.createdAt) === today)
+      .map((e) => e.summary.replace(/^Выполнено:\s*/i, '').trim()).filter(Boolean);
+    if (doneToday.length) lines.push('- Выполнено сегодня: ' + [...new Set(doneToday)].map((x) => `«${x}»`).join(', ') + '.');
+    const entriesToday = state.journal.filter((e) => (e.entryType === 'diary' || e.entryType === 'inbox') && dayOf(e.createdAt) === today);
+    if (entriesToday.length) {
+      lines.push('- Записи за сегодня: ' + entriesToday.slice(-8).map((e) => `${e.entryType === 'diary' ? 'дневник' : 'идея'}: «${String(e.summary).replace(/\s+/g, ' ').slice(0, 140)}»`).join('; ') + '.');
+    }
+    const openOther = state.tasks.filter((t) => !t.isDone && !String(t.dueAt || '').startsWith(today)).slice(0, 6);
+    if (openOther.length) lines.push('- Другие открытые задачи: ' + openOther.map((t) => `«${t.title}» (${t.dueAt})`).join('; ') + '.');
+    return lines.join('\n');
+  }
+
   function buildSystemInstruction() {
     const now = new Date();
     const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -488,6 +579,9 @@
 Текущая дата и время: ${nowStr}.
 Уже существующие разделы в «Парковке идей»: ${catsStr}.
 
+Сводка за сегодня (факты для дневниковой записи; в ответе не называй её «сводкой»):
+${buildTodayDigest()}
+
 1. Если в сообщении есть конкретные ЗАДАЧИ со сроком/дедлайном, добавь в конец ответа блок:
 \`\`\`tasks_json
 [
@@ -496,7 +590,7 @@
 \`\`\`
 
 2. Правила для «Журнала» и «Парковки идей» (блок journal_json):
-- Если пользователь произносит фразу вроде «запись в дневник» / «запись в дневнике» ИЛИ рассказывает о событиях прошедшего дня / встречах / сделанных делах -> установи \`"type": "diary"\`, \`"category": ""\`. Обязательно бережно отредактируй слова пользователя в связный, грамотный, читаемый повествовательный текст от первого лица (убери оговорки, слова-паразиты, «ээ», повторы), сохранив все факты и суть. Не добавляй слова «запись в дневник» в сам текст записи.
+- Если пользователь произносит фразу вроде «запись в дневник» / «запиши в дневник» ИЛИ рассказывает о событиях прошедшего дня / встречах / сделанных делах -> установи \`"type": "diary"\`, \`"category": ""\`. Сделай не пересказ, а развёрнутую дневниковую запись от первого лица: 4–6 живых, литературных предложений (минимум четыре — одна короткая фраза не подойдёт), тёплый человеческий тон, без канцелярита, без списков и без слов «запись в дневник». Опирайся на слова пользователя И на факты «Сводки за сегодня»: упомяни, что сделано и что осталось, уровень энергии, события дня и его итог/настроение. Сохрани смысл и оценку пользователя («доволен», «устал», «насыщенно» и т. п.). Не выдумывай события и цифры, которых нет ни в словах пользователя, ни в сводке; если данных мало — раскрывай только сказанное. Пример: пользователь: «Запиши в дневник. День прошёл насыщенно, энергия на нуле, но я доволен», сводка: выполнены задачи «Подточить ножи» и «Вынести мусор», энергия 3/10. Запись: «День выдался насыщенным: наконец закрыл дела, которые тянулись с утра, — наточил ножи и вынес мусор. К вечеру энергия почти на нуле, всего 3 из 10, но на душе легко: главное сделано, и я доволен этим днём.»
 - Если пользователь делится идеей, шуткой, мыслью на будущее, заметкой по теме (книга, семья, дом/ремонт, работа и т. п.) без точного срока -> установи \`"type": "inbox"\`. САМ определи короткое и понятное название тематического раздела \`"category"\`.
   - Сначала проверь существующие разделы (${catsStr}): если по смыслу подходит существующий раздел — ОБЯЗАТЕЛЬНО используй его точное название, чтобы не плодить дубли.
   - Если подходящего раздела нет — создай новый короткий раздел с заглавной буквы (например: "Идеи для книги", "Шутки", "Семья", "Дом и участок", "Работа").
@@ -677,7 +771,16 @@
     energyDialog: $('#energyDialog'),
     energyGrid: $('#energyGrid'),
     energyCancelBtn: $('#energyCancelBtn'),
-    toastHost: $('#toastHost')
+    toastHost: $('#toastHost'),
+    lockScreen: $('#lockScreen'),
+    lockPad: $('#lockPad'),
+    lockDots: $('#lockDots'),
+    lockError: $('#lockError'),
+    lockCard: $('#lockCard'),
+    lockBtn: $('#lockBtn'),
+    pinInput: $('#pinInput'),
+    savePinBtn: $('#savePinBtn'),
+    pinStatus: $('#pinStatus')
   };
 
   /* ======================= ТОСТЫ И УВЕДОМЛЕНИЯ ======================= */
@@ -815,6 +918,11 @@
       return;
     }
 
+    if (journalFilter.type === 'diary') {
+      renderNotebook(items);
+      return;
+    }
+
     ui.journalList.innerHTML = items.map((e) => {
       const inboxCat = e.entryType === 'inbox' ? ((e.category || '').trim() || 'Общее') : '';
       const catBadge = inboxCat ? `<span class="badge cat">📁 ${esc(inboxCat)}</span>` : '';
@@ -830,6 +938,293 @@
         <button class="del" type="button" title="Удалить" aria-label="Удалить запись" data-del-journal="${esc(String(e.id))}">✕</button>
       </div>`;
     }).join('');
+  }
+
+  /* ---------------- Дневник-блокнот ---------------- */
+
+  let nbPen = { id: null, color: NOTE_INKS[0].color, eraser: false };
+  let nbSaveQueue = {};
+  let nbDirty = new Set();
+
+  function notebookPageHtml(e) {
+    const d = diaryDateInfo(e.createdAt);
+    const id = esc(String(e.id));
+    const penOn = String(nbPen.id) === String(e.id);
+    return `<article class="nb-page${penOn ? ' nb-pen-on' : ''}" data-nb-id="${id}">
+      <div class="nb-holes" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="nb-inner">
+        <div class="nb-date">
+          <span class="nb-date-main">${esc(d.main)}</span>
+          <span class="nb-date-week">${esc(d.weekday)}</span>
+          <svg class="nb-scribble" viewBox="0 0 260 14" preserveAspectRatio="none" aria-hidden="true"><path d="M3 9 C 30 2, 58 12, 88 6 S 136 11 164 5 S 216 10 257 4"/></svg>
+        </div>
+        <div class="nb-sheet">
+          <div class="nb-text">${esc(e.summary)}</div>
+          <aside class="nb-margin">
+            <span class="nb-margin-label">на полях</span>
+            <textarea class="nb-margin-input" data-nb-margin="${id}" rows="2" placeholder="заметка на полях…" aria-label="Заметка на полях">${esc(e.margin || '')}</textarea>
+          </aside>
+          <canvas class="nb-canvas${penOn ? ' nb-canvas-active' : ''}" data-nb-canvas="${id}" aria-label="Рисунок на странице"></canvas>
+        </div>
+        <div class="nb-tools">
+          <button class="nb-tool nb-pen-toggle${penOn ? ' active' : ''}" type="button" data-nb-pen="${id}">${penOn ? '✏️ Рисую — готово' : '✏️ Рисовать'}</button>
+          <span class="nb-palette" data-nb-palette="${id}"${penOn ? '' : ' hidden'}>
+            ${NOTE_INKS.map((ink) => `<button class="nb-ink${nbPen.color === ink.color && !nbPen.eraser ? ' active' : ''}" type="button" style="--ink:${ink.color}" data-nb-color="${ink.color}" title="${esc(ink.label)}" aria-label="${esc(ink.label)}"></button>`).join('')}
+            <button class="nb-tool nb-eraser${nbPen.eraser ? ' active' : ''}" type="button" data-nb-eraser="${id}" title="Ластик" aria-label="Ластик">🧽</button>
+            <button class="nb-tool" type="button" data-nb-clear="${id}" title="Стереть весь рисунок на листе">Очистить лист</button>
+          </span>
+          <button class="del nb-del" type="button" title="Удалить запись" aria-label="Удалить запись" data-del-journal="${id}">✕</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function renderNotebook(items) {
+    if (nbPen.id && !items.some((e) => String(e.id) === String(nbPen.id))) nbPen.id = null;
+    ui.journalList.innerHTML = `<div class="nb-book">
+      <div class="nb-book-hint">✒️ Дневник как блокнот: пишите на полях, рисуйте ручкой прямо на листе — всё сохраняется.</div>
+      ${items.map(notebookPageHtml).join('')}
+    </div>`;
+    requestAnimationFrame(() => {
+      $$('.nb-canvas', ui.journalList).forEach(nbAttachCanvas);
+    });
+  }
+
+  function applyPenUi() {
+    $$('.nb-page', ui.journalList).forEach((page) => {
+      const on = String(nbPen.id) === String(page.dataset.nbId);
+      page.classList.toggle('nb-pen-on', on);
+      const cv = page.querySelector('.nb-canvas');
+      if (cv) cv.classList.toggle('nb-canvas-active', on);
+      const pal = page.querySelector('.nb-palette');
+      if (pal) pal.hidden = !on;
+      const btn = page.querySelector('.nb-pen-toggle');
+      if (btn) { btn.classList.toggle('active', on); btn.textContent = on ? '✏️ Рисую — готово' : '✏️ Рисовать'; }
+      $$('.nb-ink', page).forEach((b) => b.classList.toggle('active', b.dataset.nbColor === nbPen.color && !nbPen.eraser));
+      const er = page.querySelector('.nb-eraser');
+      if (er) er.classList.toggle('active', nbPen.eraser);
+    });
+  }
+
+  function nbDrawer(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, rect };
+  }
+
+  function nbRedraw(canvas, drawing) {
+    const { ctx, rect } = nbDrawer(canvas);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    if (!rect.width || !rect.height) return;
+    const strokes = (drawing && Array.isArray(drawing.strokes)) ? drawing.strokes : [];
+    for (const s of strokes) {
+      const pts = Array.isArray(s.pts) ? s.pts : [];
+      if (!pts.length) continue;
+      const color = s.color || NOTE_INKS[0].color;
+      ctx.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = Math.max(1, (Number(s.w) || 0.0035) * rect.width);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(pts[0][0] * rect.width, pts[0][1] * rect.height, ctx.lineWidth / 2, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0] * rect.width, pts[0][1] * rect.height);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const mx = ((pts[i][0] + pts[i + 1][0]) / 2) * rect.width;
+        const my = ((pts[i][1] + pts[i + 1][1]) / 2) * rect.height;
+        ctx.quadraticCurveTo(pts[i][0] * rect.width, pts[i][1] * rect.height, mx, my);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last[0] * rect.width, last[1] * rect.height);
+      ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function nbAttachCanvas(canvas) {
+    const id = canvas.dataset.nbCanvas;
+    const findEntry = () => state.journal.find((e) => String(e.id) === String(id));
+    const paint = () => { const e = findEntry(); nbRedraw(canvas, e && e.drawing); };
+    requestAnimationFrame(paint);
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => { if (!canvas._nbStroke) paint(); });
+      ro.observe(canvas.parentElement);
+    }
+    const toNorm = (ev, rect) => [clamp01((ev.clientX - rect.left) / rect.width), clamp01((ev.clientY - rect.top) / rect.height)];
+    canvas.addEventListener('pointerdown', (ev) => {
+      if (String(nbPen.id) !== String(id)) return;
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const e = findEntry();
+      if (!e) return;
+      ev.preventDefault();
+      try { canvas.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+      const rect = canvas.getBoundingClientRect();
+      if (!e.drawing || !Array.isArray(e.drawing.strokes)) e.drawing = { strokes: [] };
+      const stroke = { color: nbPen.color, w: nbPen.eraser ? 0.018 : 0.0032, erase: nbPen.eraser, pts: [toNorm(ev, rect)] };
+      e.drawing.strokes.push(stroke);
+      nbDirty.add(String(id));
+      canvas._nbStroke = { pointerId: ev.pointerId, stroke, last: stroke.pts[0], rect };
+      const { ctx } = nbDrawer(canvas);
+      ctx.globalCompositeOperation = stroke.erase ? 'destination-out' : 'source-over';
+      ctx.fillStyle = stroke.color;
+      ctx.beginPath();
+      ctx.arc(stroke.pts[0][0] * rect.width, stroke.pts[0][1] * rect.height, Math.max(1, stroke.w * rect.width) / 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    });
+    canvas.addEventListener('pointermove', (ev) => {
+      const st = canvas._nbStroke;
+      if (!st || st.pointerId !== ev.pointerId) return;
+      ev.preventDefault();
+      const rect = st.rect;
+      const p = toNorm(ev, rect);
+      const dx = (p[0] - st.last[0]) * rect.width;
+      const dy = (p[1] - st.last[1]) * rect.height;
+      if (dx * dx + dy * dy < 1.5) return;
+      st.stroke.pts.push(p);
+      const { ctx } = nbDrawer(canvas);
+      ctx.globalCompositeOperation = st.stroke.erase ? 'destination-out' : 'source-over';
+      ctx.strokeStyle = st.stroke.color;
+      ctx.lineWidth = Math.max(1, st.stroke.w * rect.width);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(st.last[0] * rect.width, st.last[1] * rect.height);
+      ctx.lineTo(p[0] * rect.width, p[1] * rect.height);
+      ctx.stroke();
+      ctx.globalCompositeOperation = 'source-over';
+      st.last = p;
+    });
+    const finish = (ev) => {
+      const st = canvas._nbStroke;
+      if (!st || (ev && st.pointerId !== ev.pointerId)) return;
+      canvas._nbStroke = null;
+      paint();
+      nbQueueSave(id);
+    };
+    canvas.addEventListener('pointerup', finish);
+    canvas.addEventListener('pointercancel', finish);
+  }
+
+  function nbQueueSave(id) {
+    const key = String(id);
+    nbDirty.add(key);
+    clearTimeout(nbSaveQueue[key]);
+    nbSaveQueue[key] = setTimeout(() => nbFlushSave(key), 700);
+  }
+
+  function nbFlushSave(id) {
+    const key = String(id);
+    clearTimeout(nbSaveQueue[key]);
+    delete nbSaveQueue[key];
+    if (!nbDirty.has(key)) return;
+    const e = state.journal.find((x) => String(x.id) === key);
+    nbDirty.delete(key);
+    if (!e) return;
+    if (syncEnabled()) {
+      syncApi('POST', '/api/journal/' + encodeURIComponent(key) + '/meta', { margin: e.margin || '', drawing: e.drawing || null })
+        .then((d) => {
+          if (!d || !d.state) return;
+          const beforeIds = state.journal.map((x) => String(x.id)).join(',');
+          const keep = {};
+          for (const k of nbDirty) {
+            const cur = state.journal.find((x) => String(x.id) === k);
+            if (cur) keep[k] = { margin: cur.margin || '', drawing: cur.drawing || null };
+          }
+          applyCloudState(d.state, { skipJournalRender: true });
+          for (const k in keep) {
+            const ent = state.journal.find((x) => String(x.id) === k);
+            if (ent) { ent.margin = keep[k].margin; ent.drawing = keep[k].drawing; }
+          }
+          const afterIds = state.journal.map((x) => String(x.id)).join(',');
+          if (beforeIds !== afterIds && !Object.keys(keep).length) renderJournal();
+        })
+        .catch((err) => {
+          nbDirty.add(key);
+          toast('Не удалось сохранить запись дневника: ' + ((err && err.message) || err), 'error', 5000);
+        });
+      return;
+    }
+    saveState();
+  }
+
+  /* ---------------- PIN-код ---------------- */
+
+  let pinEntry = '';
+
+  function currentPin() { return str(state.settings.pin); }
+
+  function renderLockDots() {
+    if (!ui.lockDots) return;
+    const len = Math.max(4, currentPin().length || 4);
+    const shown = Math.min(pinEntry.length, len);
+    ui.lockDots.innerHTML = Array.from({ length: len }, (_, i) => `<i class="${i < shown ? 'on' : ''}"></i>`).join('');
+  }
+
+  function showLock() {
+    if (!ui.lockScreen) return;
+    pinEntry = '';
+    if (ui.lockError) ui.lockError.textContent = '';
+    renderLockDots();
+    ui.lockScreen.hidden = false;
+    document.body.classList.add('is-locked');
+  }
+
+  function hideLock() {
+    if (!ui.lockScreen) return;
+    ui.lockScreen.hidden = true;
+    document.body.classList.remove('is-locked');
+  }
+
+  function pinIsUnlocked() {
+    const pin = currentPin();
+    if (!pin) return true;
+    try { return sessionStorage.getItem(SESSION_UNLOCK_KEY) === pin; } catch (e) { return false; }
+  }
+
+  function submitPin() {
+    const pin = currentPin();
+    if (!pin) { hideLock(); return; }
+    if (pinEntry === pin) {
+      try { sessionStorage.setItem(SESSION_UNLOCK_KEY, pin); } catch (e) { /* ignore */ }
+      hideLock();
+      return;
+    }
+    if (ui.lockError) ui.lockError.textContent = 'Неверный PIN-код';
+    if (ui.lockCard) {
+      ui.lockCard.classList.add('lock-shake');
+      setTimeout(() => ui.lockCard.classList.remove('lock-shake'), 450);
+    }
+    pinEntry = '';
+    renderLockDots();
+  }
+
+  function pressPinKey(key) {
+    if (!ui.lockScreen || ui.lockScreen.hidden) return;
+    if (key === 'del') { pinEntry = pinEntry.slice(0, -1); if (ui.lockError) ui.lockError.textContent = ''; renderLockDots(); return; }
+    if (!/^\d$/.test(key)) return;
+    if (pinEntry.length >= Math.max(4, currentPin().length || 4)) return;
+    pinEntry += key;
+    if (ui.lockError) ui.lockError.textContent = '';
+    renderLockDots();
+    if (pinEntry.length >= currentPin().length) setTimeout(submitPin, 120);
+  }
+
+  function initLock() {
+    if (!ui.lockScreen) return;
+    if (!pinIsUnlocked()) showLock();
+    renderLockDots();
   }
 
   function renderTasks() {
@@ -895,6 +1290,7 @@
     ui.eveningInput.value = state.settings.eveningTime;
     if (ui.syncUrlInput) ui.syncUrlInput.value = state.settings.syncUrl || '';
     if (ui.syncTokenInput) ui.syncTokenInput.value = state.settings.syncToken || '';
+    if (ui.pinInput) ui.pinInput.value = state.settings.pin || '';
     renderSyncStatus();
     renderNotifyStatus();
     updateDataStats();
@@ -1285,6 +1681,40 @@
   /* ======================= СОБЫТИЯ ======================= */
 
   function bindEvents() {
+    // PIN-код
+    if (ui.lockPad) {
+      ui.lockPad.addEventListener('click', (e) => {
+        const btn = e.target instanceof Element ? e.target.closest('[data-pin]') : null;
+        if (!btn) return;
+        pressPinKey(btn.dataset.pin);
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (!ui.lockScreen || ui.lockScreen.hidden) return;
+      if (/^\d$/.test(e.key)) { e.preventDefault(); pressPinKey(e.key); }
+      else if (e.key === 'Backspace') { e.preventDefault(); pressPinKey('del'); }
+    });
+    if (ui.lockBtn) {
+      ui.lockBtn.addEventListener('click', () => {
+        try { sessionStorage.removeItem(SESSION_UNLOCK_KEY); } catch (e) { /* ignore */ }
+        showLock();
+      });
+    }
+    if (ui.savePinBtn) {
+      ui.savePinBtn.addEventListener('click', () => {
+        const pin = ui.pinInput.value.replace(/\D/g, '').slice(0, 8);
+        state.settings.pin = pin;
+        saveState();
+        ui.pinInput.value = pin;
+        if (ui.pinStatus) ui.pinStatus.textContent = pin ? 'PIN-код сохранён — спросит его при следующем открытии страницы.' : 'PIN отключён — страница открывается без кода.';
+        if (pin) { try { sessionStorage.setItem(SESSION_UNLOCK_KEY, pin); } catch (e) { /* ignore */ } }
+        hideLock();
+        renderLockDots();
+        toast(pin ? 'PIN-код сохранён' : 'PIN-код отключён', 'info', 2500);
+      });
+      ui.pinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ui.savePinBtn.click(); } });
+    }
+
     // Вкладки
     ui.tabs.forEach((t) => t.addEventListener('click', () => activateTab(t.dataset.tab)));
     window.addEventListener('hashchange', () => {
@@ -1376,8 +1806,52 @@
       journalSearchQuery = ui.journalSearch.value;
       renderJournal();
     });
+    ui.journalList.addEventListener('input', (e) => {
+      const ta = e.target instanceof Element ? e.target.closest('[data-nb-margin]') : null;
+      if (!ta) return;
+      const id = ta.dataset.nbMargin;
+      const ent = state.journal.find((x) => String(x.id) === String(id));
+      if (!ent) return;
+      ent.margin = ta.value;
+      nbQueueSave(id);
+    });
     ui.journalList.addEventListener('click', (e) => {
-      const btn = e.target instanceof Element ? e.target.closest('[data-del-journal]') : null;
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      const penBtn = target.closest('[data-nb-pen]');
+      if (penBtn) {
+        const id = penBtn.dataset.nbPen;
+        nbPen.id = String(nbPen.id) === String(id) ? null : String(id);
+        nbPen.eraser = false;
+        applyPenUi();
+        return;
+      }
+      const colorBtn = target.closest('[data-nb-color]');
+      if (colorBtn) {
+        nbPen.color = colorBtn.dataset.nbColor;
+        nbPen.eraser = false;
+        applyPenUi();
+        return;
+      }
+      const eraserBtn = target.closest('[data-nb-eraser]');
+      if (eraserBtn) {
+        nbPen.eraser = !nbPen.eraser;
+        applyPenUi();
+        return;
+      }
+      const clearBtn = target.closest('[data-nb-clear]');
+      if (clearBtn) {
+        if (!confirm('Стереть весь рисунок на этом листе?')) return;
+        const id = String(clearBtn.dataset.nbClear);
+        const ent = state.journal.find((x) => String(x.id) === id);
+        if (!ent) return;
+        ent.drawing = null;
+        const cv = $$('.nb-canvas', ui.journalList).find((c) => String(c.dataset.nbCanvas) === id);
+        if (cv) nbRedraw(cv, null);
+        nbQueueSave(id);
+        return;
+      }
+      const btn = target.closest('[data-del-journal]');
       if (!btn) return;
       if (!confirm('Удалить запись?')) return;
       const id = btn.dataset.delJournal;
@@ -1701,6 +2175,7 @@
     }
 
     bindEvents();
+    initLock();
     loadSettingsUI();
     renderAll();
     buildEnergyGrid();

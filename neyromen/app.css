@@ -834,3 +834,253 @@ input::placeholder { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+
+/* ---------------- дневник-блокнот ---------------- */
+
+.nb-book { display: flex; flex-direction: column; gap: 26px; }
+.nb-book-hint {
+  font-size: 13px;
+  color: var(--muted);
+  margin: -2px 0 2px 2px;
+}
+
+.nb-page {
+  position: relative;
+  padding: 20px 16px 12px 46px;
+  border-radius: 10px 16px 16px 10px;
+  background:
+    radial-gradient(140% 100% at 0% 0%, rgba(255, 255, 255, 0.5), transparent 60%),
+    linear-gradient(180deg, #f8f1de 0%, #efe4cb 100%);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.5),
+    inset 0 0 0 1px rgba(110, 80, 30, 0.18),
+    inset 0 0 70px rgba(120, 90, 40, 0.12);
+  color: #2b2a26;
+  transform: rotate(-0.3deg);
+  font-family: "Caveat", "Segoe Print", "Segoe Script", "Comic Sans MS", cursive;
+}
+.nb-page:nth-child(odd) { transform: rotate(0.35deg); }
+
+.nb-holes {
+  position: absolute;
+  left: 15px; top: 0; bottom: 0;
+  display: flex; flex-direction: column; justify-content: space-around; align-items: center;
+  pointer-events: none;
+}
+.nb-holes i {
+  display: block;
+  width: 12px; height: 12px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #443d31, #13110d 72%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.8), 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.nb-date {
+  position: relative;
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px;
+  margin: 2px 0 18px 8px;
+  color: #23304d;
+  width: fit-content;
+}
+.nb-date-main {
+  display: inline-block;
+  font-size: clamp(28px, 4vw, 38px);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.5px;
+  transform: rotate(-1.2deg);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+.nb-date-week {
+  font-size: 20px;
+  font-weight: 600;
+  color: #7a5c24;
+  transform: rotate(1deg);
+}
+.nb-scribble {
+  position: absolute;
+  left: 2px; bottom: -13px;
+  width: min(260px, 90%);
+  height: 12px;
+  overflow: visible;
+  pointer-events: none;
+}
+.nb-scribble path { fill: none; stroke: #9c2233; stroke-width: 2.2; stroke-linecap: round; opacity: 0.85; }
+
+.nb-sheet {
+  position: relative;
+  margin-left: 8px;
+  padding: 4px 8px 6px 16px;
+  min-height: 110px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 132px;
+  gap: 14px;
+  border-left: 2px solid rgba(156, 34, 51, 0.45);
+  border-radius: 4px;
+  background-image: linear-gradient(transparent 30px, rgba(70, 100, 140, 0.18) 30px 31px);
+  background-size: 100% 31px;
+}
+
+.nb-text {
+  font-size: clamp(20px, 2.3vw, 23px);
+  line-height: 31px;
+  color: #23304d;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-top: 0;
+}
+
+.nb-margin {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 1px dashed rgba(70, 100, 140, 0.35);
+  padding-left: 10px;
+  min-width: 0;
+}
+.nb-margin-label {
+  font-size: 15px;
+  color: #8a6d3b;
+  transform: rotate(-1.5deg);
+  letter-spacing: 0.4px;
+}
+.nb-margin-input {
+  width: 100%;
+  min-height: 64px;
+  border: none;
+  background: transparent;
+  color: #9c2233;
+  font-family: inherit;
+  font-size: 18px;
+  line-height: 24px;
+  resize: vertical;
+  outline: none;
+  padding: 0;
+}
+.nb-margin-input::placeholder { color: rgba(156, 34, 51, 0.45); }
+.nb-margin-input:focus { background: rgba(255, 255, 255, 0.25); border-radius: 4px; }
+
+.nb-lines { display: none; }
+.nb-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: 4px;
+}
+.nb-canvas-active { pointer-events: auto; cursor: crosshair; touch-action: none; }
+.nb-pen-on { box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5), 0 0 0 2px rgba(156, 34, 51, 0.55), inset 0 0 0 1px rgba(110, 80, 30, 0.18); }
+
+.nb-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin: 12px 0 0 8px;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+}
+.nb-tool {
+  border: 1px solid rgba(80, 60, 30, 0.28);
+  background: rgba(255, 255, 255, 0.38);
+  color: #4a3b22;
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.nb-tool:hover { background: rgba(255, 255, 255, 0.65); }
+.nb-tool.active { background: #23304d; color: #f4ecd8; border-color: #23304d; }
+.nb-palette { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nb-ink {
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.75);
+  background: var(--ink);
+  cursor: pointer;
+  padding: 0;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+.nb-ink.active { outline: 2px solid #23304d; outline-offset: 1px; }
+.nb-del { margin-left: auto; color: #8a6d3b; }
+.nb-del:hover { color: #9c2233; background: rgba(156, 34, 51, 0.12); }
+
+/* ---------------- экран блокировки (PIN) ---------------- */
+
+.lock-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background:
+    radial-gradient(900px 480px at 50% 0%, rgba(123, 241, 196, 0.08), transparent 60%),
+    #08090c;
+}
+.lock-card {
+  width: min(360px, 100%);
+  text-align: center;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  padding: 28px 22px 20px;
+  box-shadow: var(--shadow-lg);
+}
+.lock-emblem {
+  width: 54px; height: 54px;
+  margin: 0 auto 12px;
+  border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 24px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(123, 241, 196, 0.35);
+}
+.lock-title { margin: 0 0 4px; font-size: 20px; }
+.lock-title span { color: var(--accent); }
+.lock-sub { margin: 0 0 16px; color: var(--muted); font-size: 13.5px; }
+.lock-dots { display: flex; justify-content: center; gap: 10px; margin-bottom: 18px; }
+.lock-dots i {
+  width: 14px; height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: transparent;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.lock-dots i.on { background: var(--accent); border-color: var(--accent); }
+.lock-pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.lock-pad button {
+  height: 54px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 20px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.lock-pad button:hover { background: rgba(255, 255, 255, 0.06); border-color: var(--line-strong); }
+.lock-pad button:active { transform: scale(0.97); }
+.lock-pad .lock-hintkey { opacity: 0.25; pointer-events: none; }
+.lock-error { min-height: 18px; margin: 12px 0 0; color: var(--danger); font-size: 13px; }
+.lock-shake { animation: lockShake 0.4s ease; }
+@keyframes lockShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(7px); }
+  60% { transform: translateX(-5px); }
+  80% { transform: translateX(4px); }
+}
+body.is-locked { overflow: hidden; }
+.lock-btn { cursor: pointer; background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 7px 10px; font-size: 13px; }
+.lock-btn:hover { border-color: var(--line-strong); }
+
+@media (max-width: 640px) {
+  .nb-page { padding: 16px 12px 10px 38px; }
+  .nb-sheet { grid-template-columns: 1fr; gap: 8px; }
+  .nb-margin { border-left: none; border-top: 1px dashed rgba(70, 100, 140, 0.35); padding-left: 0; padding-top: 6px; }
+  .nb-margin-input { min-height: 44px; }
+  .nb-date-main { font-size: 28px; }
+}
