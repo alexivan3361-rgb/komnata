@@ -365,6 +365,7 @@
       energyLog: cloud.energyLog,
       ritualsLog: cloud.ritualsLog
     });
+    const mergedMeta = mergeDayMeta(ns.journal);
     const sig = cloudSig(ns);
     if (skipIfSame && sig === cloudSignature) return false;
     cloudSignature = sig;
@@ -384,6 +385,7 @@
     state.energyLog = ns.energyLog;
     state.ritualsLog = ns.ritualsLog;
     saveState();
+    if (mergedMeta.size) pushJournalMeta(mergedMeta);
     if (skipJournalRender) {
       renderEnergyPill();
       renderModeBar();
@@ -946,23 +948,137 @@ ${buildTodayDigest()}
   let nbSaveQueue = {};
   let nbDirty = new Set();
 
-  function notebookPageHtml(e) {
-    const d = diaryDateInfo(e.createdAt);
-    const id = esc(String(e.id));
-    const penOn = String(nbPen.id) === String(e.id);
-    return `<article class="nb-page${penOn ? ' nb-pen-on' : ''}" data-nb-id="${id}">
-      <div class="nb-holes" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  function pluralRu(n, forms) {
+    const a = Math.abs(n) % 100;
+    const b = a % 10;
+    if (a > 10 && a < 20) return forms[2];
+    if (b > 1 && b < 5) return forms[1];
+    if (b === 1) return forms[0];
+    return forms[2];
+  }
+
+  function diaryDayKey(iso) {
+    const t = new Date(iso);
+    return isNaN(t.getTime()) ? String(iso || '') : localDateStr(t);
+  }
+
+  // Один лист блокнота = один день: все дневниковые записи дня по времени.
+  function groupDiaryByDay(items) {
+    const map = new Map();
+    for (const e of items) {
+      const key = diaryDayKey(e.createdAt);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(e);
+    }
+    const days = [];
+    for (const [key, list] of map) {
+      list.sort((a, b) => (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+      days.push({ key, anchor: list[0], entries: list, date: diaryDateInfo(list[0].createdAt) });
+    }
+    days.sort((a, b) => String(b.key).localeCompare(String(a.key)));
+    return days;
+  }
+
+  // Поля/рисунок — общие для листа дня, поэтому храним их на самой ранней записи дня (якоре).
+  function mergeDayMeta(journal) {
+    const changed = new Set();
+    const groups = new Map();
+    for (const e of journal) {
+      if (!e || e.entryType !== 'diary') continue;
+      const t = new Date(e.createdAt);
+      if (isNaN(t.getTime())) continue;
+      const key = localDateStr(t);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    }
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+      const anchor = list[0];
+      const margins = [];
+      const strokes = [];
+      for (const e of list) {
+        const m = str(e.margin).trim();
+        if (m) margins.push(m);
+        if (e.drawing && Array.isArray(e.drawing.strokes) && e.drawing.strokes.length) strokes.push(...e.drawing.strokes);
+      }
+      const newMargin = margins.join('\n');
+      const newDrawing = strokes.length ? { strokes } : null;
+      if (str(anchor.margin) !== newMargin || JSON.stringify(anchor.drawing || null) !== JSON.stringify(newDrawing)) {
+        anchor.margin = newMargin;
+        anchor.drawing = newDrawing;
+        changed.add(String(anchor.id));
+      }
+      for (let i = 1; i < list.length; i++) {
+        const e = list[i];
+        if (str(e.margin) || e.drawing) {
+          e.margin = '';
+          e.drawing = null;
+          changed.add(String(e.id));
+        }
+      }
+    }
+    return changed;
+  }
+
+  let metaPushChain = Promise.resolve();
+  function pushJournalMeta(ids) {
+    if (!syncEnabled() || !ids || !ids.size) return;
+    const list = [...ids];
+    metaPushChain = metaPushChain.then(async () => {
+      for (const id of list) {
+        const e = state.journal.find((x) => String(x.id) === String(id));
+        if (!e) continue;
+        try {
+          await syncApi('POST', '/api/journal/' + encodeURIComponent(id) + '/meta', { margin: e.margin || '', drawing: e.drawing || null });
+        } catch (err) { /* повторим при следующей синхронизации */ }
+      }
+    }).catch(() => {});
+  }
+
+  // Если удалить запись-якорь дня, её поля и рисунок переезжают на следующую запись этого дня.
+  function diaryMetaSuccessor(id) {
+    const ent = state.journal.find((x) => String(x.id) === String(id));
+    if (!ent || ent.entryType !== 'diary') return null;
+    const hasMeta = str(ent.margin).trim() || ent.drawing;
+    if (!hasMeta) return null;
+    const key = diaryDayKey(ent.createdAt);
+    const rest = state.journal.filter((x) => String(x.id) !== String(id) && x.entryType === 'diary' && diaryDayKey(x.createdAt) === key);
+    if (!rest.length) return null;
+    rest.sort((a, b) => (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+    const target = rest[0];
+    const margins = [target.margin, ent.margin].map((m) => str(m).trim()).filter(Boolean);
+    const strokes = [];
+    if (target.drawing && Array.isArray(target.drawing.strokes)) strokes.push(...target.drawing.strokes);
+    if (ent.drawing && Array.isArray(ent.drawing.strokes)) strokes.push(...ent.drawing.strokes);
+    return { target, margin: margins.join('\n'), drawing: strokes.length ? { strokes } : null };
+  }
+
+  function notebookDayHtml(day) {
+    const anchor = day.anchor;
+    const id = esc(String(anchor.id));
+    const penOn = String(nbPen.id) === String(anchor.id);
+    const d = day.date;
+    const countLabel = `${day.entries.length} ${pluralRu(day.entries.length, ['запись', 'записи', 'записей'])}`;
+    const entriesHtml = day.entries.map((e) => `<div class="nb-entry" data-entry-id="${esc(String(e.id))}">
+          <span class="nb-time">${esc(fmtTime(e.createdAt) || '—')}</span>
+          <div class="nb-entry-text">${esc(e.summary)}</div>
+          <button class="nb-entry-del" type="button" title="Удалить эту запись" aria-label="Удалить запись" data-del-journal="${esc(String(e.id))}">✕</button>
+        </div>`).join('');
+    return `<article class="nb-page${penOn ? ' nb-pen-on' : ''}" data-nb-id="${id}" data-nb-day="${esc(day.key)}">
+      <div class="nb-holes" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
       <div class="nb-inner">
         <div class="nb-date">
           <span class="nb-date-main">${esc(d.main)}</span>
           <span class="nb-date-week">${esc(d.weekday)}</span>
+          <span class="nb-date-count">${esc(countLabel)}</span>
           <svg class="nb-scribble" viewBox="0 0 260 14" preserveAspectRatio="none" aria-hidden="true"><path d="M3 9 C 30 2, 58 12, 88 6 S 136 11 164 5 S 216 10 257 4"/></svg>
         </div>
         <div class="nb-sheet">
-          <div class="nb-text">${esc(e.summary)}</div>
+          <div class="nb-day-text">${entriesHtml}</div>
           <aside class="nb-margin">
             <span class="nb-margin-label">на полях</span>
-            <textarea class="nb-margin-input" data-nb-margin="${id}" rows="2" placeholder="заметка на полях…" aria-label="Заметка на полях">${esc(e.margin || '')}</textarea>
+            <textarea class="nb-margin-input" data-nb-margin="${id}" rows="2" placeholder="заметка на полях…" aria-label="Заметка на полях">${esc(anchor.margin || '')}</textarea>
           </aside>
           <canvas class="nb-canvas${penOn ? ' nb-canvas-active' : ''}" data-nb-canvas="${id}" aria-label="Рисунок на странице"></canvas>
         </div>
@@ -973,17 +1089,17 @@ ${buildTodayDigest()}
             <button class="nb-tool nb-eraser${nbPen.eraser ? ' active' : ''}" type="button" data-nb-eraser="${id}" title="Ластик" aria-label="Ластик">🧽</button>
             <button class="nb-tool" type="button" data-nb-clear="${id}" title="Стереть весь рисунок на листе">Очистить лист</button>
           </span>
-          <button class="del nb-del" type="button" title="Удалить запись" aria-label="Удалить запись" data-del-journal="${id}">✕</button>
         </div>
       </div>
     </article>`;
   }
 
   function renderNotebook(items) {
-    if (nbPen.id && !items.some((e) => String(e.id) === String(nbPen.id))) nbPen.id = null;
+    const days = groupDiaryByDay(items);
+    if (nbPen.id && !days.some((d) => String(d.anchor.id) === String(nbPen.id))) nbPen.id = null;
     ui.journalList.innerHTML = `<div class="nb-book">
-      <div class="nb-book-hint">✒️ Дневник как блокнот: пишите на полях, рисуйте ручкой прямо на листе — всё сохраняется.</div>
-      ${items.map(notebookPageHtml).join('')}
+      <div class="nb-book-hint">✒️ Дневник как блокнот: один лист — один день. Записи дня идут по времени сверху вниз; можно писать на полях и рисовать ручкой прямо на листе.</div>
+      ${days.map(notebookDayHtml).join('')}
     </div>`;
     requestAnimationFrame(() => {
       $$('.nb-canvas', ui.journalList).forEach(nbAttachCanvas);
@@ -1642,7 +1758,9 @@ ${buildTodayDigest()}
     const keepKeyState = normalizeState(raw);
     keepKeyState.settings.apiKey = keepApiKey;
     state = keepKeyState;
+    const mergedImport = mergeDayMeta(state.journal);
     saveState();
+    if (mergedImport.size) pushJournalMeta(mergedImport);
     loadSettingsUI();
     renderAll();
     buildEnergyGrid();
@@ -1856,13 +1974,20 @@ ${buildTodayDigest()}
       if (!confirm('Удалить запись?')) return;
       const id = btn.dataset.delJournal;
       if (syncEnabled()) {
-        syncApi('DELETE', '/api/journal/' + encodeURIComponent(id))
+        const succ = diaryMetaSuccessor(id);
+        const delPromise = succ
+          ? syncApi('POST', '/api/journal/' + encodeURIComponent(succ.target.id) + '/meta', { margin: succ.margin, drawing: succ.drawing })
+              .then(() => syncApi('DELETE', '/api/journal/' + encodeURIComponent(id)))
+          : syncApi('DELETE', '/api/journal/' + encodeURIComponent(id));
+        delPromise
           .then((d) => { applyCloudState(d.state); toast('Запись удалена', 'info', 2500); })
           .catch((err) => toast('Не удалось удалить запись: ' + ((err && err.message) || err), 'error', 5000));
         return;
       }
       const idx = state.journal.findIndex((x) => String(x.id) === String(id));
       if (idx !== -1) {
+        const succ = diaryMetaSuccessor(id);
+        if (succ) { succ.target.margin = succ.margin; succ.target.drawing = succ.drawing; }
         state.journal.splice(idx, 1);
         saveState();
         renderJournal();
@@ -2106,6 +2231,7 @@ ${buildTodayDigest()}
     window.addEventListener('storage', (e) => {
       if (e.key !== LS_KEY) return;
       state = loadState();
+      mergeDayMeta(state.journal);
       renderAll();
       loadSettingsUI();
       buildEnergyGrid();
@@ -2172,6 +2298,12 @@ ${buildTodayDigest()}
         const keepHash = location.hash && !/^#sync=/.test(location.hash) ? location.hash : '';
         history.replaceState(null, '', location.pathname + keepHash);
       } catch (e) { /* ignore */ }
+    }
+
+    const mergedLocal = mergeDayMeta(state.journal);
+    if (mergedLocal.size) {
+      saveState();
+      pushJournalMeta(mergedLocal);
     }
 
     bindEvents();
