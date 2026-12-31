@@ -1311,10 +1311,11 @@ ${buildTodayDigest()}
     }
     stickerPackLoading
       .then(() => {
-        $$('.nb-sticker-grid', ui.journalList).forEach((g) => { if (g.dataset.loaded !== '1') { g.dataset.loaded = ''; renderStickerGrid(g); } });
+        $$('.nb-sticker-grid', ui.journalList).forEach((g) => { if (g.dataset.loaded === 'loading') { g.dataset.loaded = ''; renderStickerGrid(g); } });
       })
       .catch(() => {
         $$('.nb-sticker-grid', ui.journalList).forEach((g) => {
+          if (g.dataset.loaded !== 'loading') return;
           g.dataset.loaded = '';
           g.innerHTML = '<div class="nb-sticker-note">Не удалось загрузить стикеры — нужна связь с интернетом. Нажмите «Стикер» ещё раз, чтобы повторить.</div>';
         });
