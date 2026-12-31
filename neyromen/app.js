@@ -492,6 +492,42 @@
     return [...map.values()].sort((a, b) => b.count - a.count || Number(b.user) - Number(a.user) || a.name.localeCompare(b.name, 'ru'));
   }
 
+  // Цвета папок: стабильно подбираются по названию, одинаковы на всех устройствах.
+  const CAT_PALETTE = [
+    '#ff8a65', '#ffd54f', '#aed581', '#4dd0a1', '#4fc3f7', '#7986cb', '#ba68c8',
+    '#f06292', '#ffb74d', '#4db6ac', '#e57373', '#9575cd', '#dce775', '#64b5f6'
+  ];
+
+  function hslToHex(h, s, l) {
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => {
+      const k = (n + h / 30) % 12;
+      const c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+      return Math.round(c * 255).toString(16).padStart(2, '0');
+    };
+    return '#' + f(0) + f(8) + f(4);
+  }
+
+  // Цвета папок: равномерно по цветовому кругу, по алфавиту названий —
+  // одинаковы на всех устройствах, и любые две папки точно разного цвета.
+  function catColorMap(cats) {
+    const names = cats.map((c) => String(c.name)).sort((a, b) => a.localeCompare(b, 'ru'));
+    const n = names.length;
+    const map = new Map();
+    for (let i = 0; i < n; i++) {
+      const hue = (12 + (360 * i) / Math.max(1, n)) % 360;
+      map.set(names[i], hslToHex(hue, 0.66, 0.7));
+    }
+    return map;
+  }
+
+  function hexRgba(hex, a) {
+    const h = String(hex || '').replace('#', '');
+    if (h.length !== 6) return 'rgba(123, 241, 196, ' + a + ')';
+    const n = parseInt(h, 16);
+    return 'rgba(' + ((n >> 16) & 255) + ', ' + ((n >> 8) & 255) + ', ' + (n & 255) + ', ' + a + ')';
+  }
+
   /* ---------------- Папки «Парковки идей» ---------------- */
 
   function folderExists(name) {
@@ -1015,6 +1051,7 @@ ${buildTodayDigest()}
 
   function renderJournal() {
     ui.journalTabs.forEach((b) => b.classList.toggle('active', b.dataset.jtype === journalFilter.type));
+    const catColors = catColorMap(getInboxCategories());
 
     if (journalFilter.type === 'inbox') {
       const cats = getInboxCategories();
@@ -1025,7 +1062,14 @@ ${buildTodayDigest()}
       ui.catBar.hidden = false;
       ui.catBar.innerHTML =
         `<button class="cat-pill ${journalFilter.category === 'all' ? 'active' : ''}" type="button" data-cat="all">Все разделы</button>` +
-        cats.map((c) => `<button class="cat-pill ${journalFilter.category === c.name ? 'active' : ''}" type="button" data-cat="${esc(c.name)}" title="${c.user ? 'Папка создана вручную — ИИ раскладывает идеи по ней' : 'Раздел из записей'}">${c.user ? '📂' : '📁'} ${esc(c.name)} (${c.count})</button>`).join('') +
+        cats.map((c) => {
+          const col = catColors.get(c.name) || CAT_PALETTE[0];
+          const active = journalFilter.category === c.name;
+          const st = active
+            ? `background:${col};border-color:${col};color:#12161c;`
+            : `background:${hexRgba(col, 0.13)};border-color:${hexRgba(col, 0.55)};color:${col};`;
+          return `<button class="cat-pill cat-colored${active ? ' active' : ''}" type="button" style="${st}" data-cat="${esc(c.name)}" title="${c.user ? 'Папка создана вручную — ИИ раскладывает идеи по ней' : 'Раздел из записей'}">${c.user ? '📂' : '📁'} ${esc(c.name)} (${c.count})</button>`;
+        }).join('') +
         `<button class="cat-pill cat-add" type="button" data-cat-add title="Создать папку — ИИ будет раскладывать идеи по ней">＋ Папка</button>` +
         (selCat ? `<span class="cat-actions"><button class="cat-pill cat-act" type="button" data-cat-rename title="Переименовать папку">✎ Переименовать</button><button class="cat-pill cat-act cat-act-del" type="button" data-cat-delete title="Удалить папку">🗑 Удалить</button></span>` : '');
     } else {
@@ -1057,9 +1101,13 @@ ${buildTodayDigest()}
     }
 
     ui.journalList.innerHTML = items.map((e) => {
+      const eid = esc(String(e.id));
       const inboxCat = e.entryType === 'inbox' ? ((e.category || '').trim() || 'Общее') : '';
-      const catBadge = inboxCat ? `<span class="badge cat">📁 ${esc(inboxCat)}</span>` : '';
-      return `<div class="card">
+      const catCol = inboxCat ? (catColors.get(inboxCat) || CAT_PALETTE[0]) : '';
+      const catBadge = inboxCat
+        ? `<span class="badge cat" style="background:${hexRgba(catCol, 0.15)};color:${catCol};border-color:${hexRgba(catCol, 0.45)}">📁 ${esc(inboxCat)}</span>`
+        : '';
+      return `<div class="card" data-entry-id="${eid}">
         <div class="card-main">
           <div class="meta">
             <span class="badge ${esc(e.entryType)}">${esc(LABELS[e.entryType] || e.entryType)}</span>
@@ -1068,7 +1116,10 @@ ${buildTodayDigest()}
           </div>
           <div class="summary-text">${esc(e.summary)}</div>
         </div>
-        <button class="del" type="button" title="Удалить" aria-label="Удалить запись" data-del-journal="${esc(String(e.id))}">✕</button>
+        <span class="card-acts">
+          <button class="edit" type="button" title="Редактировать запись" aria-label="Редактировать запись" data-edit-journal="${eid}">✎</button>
+          <button class="del" type="button" title="Удалить" aria-label="Удалить запись" data-del-journal="${eid}">✕</button>
+        </span>
       </div>`;
     }).join('');
   }
@@ -1197,6 +1248,79 @@ ${buildTodayDigest()}
     return { target, margin: margins.join('\n'), drawing: strokes.length ? { strokes } : null, stickers };
   }
 
+  /* ---------------- Редактирование текста записей ---------------- */
+
+  function editGrowInput(ta) {
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const min = ta.classList.contains('card-edit-input') ? 84 : 62;
+    ta.style.height = Math.max(min, ta.scrollHeight) + 'px';
+  }
+
+  function entryEditStart(row, id) {
+    if (!row) return;
+    const ent = state.journal.find((x) => String(x.id) === String(id));
+    if (!ent) return;
+    const eid = esc(String(id));
+    if (row.classList.contains('nb-entry')) {
+      if (row.classList.contains('nb-entry-editing')) return;
+      const textEl = row.querySelector('.nb-entry-text');
+      if (!textEl) return;
+      row.classList.add('nb-entry-editing');
+      textEl.outerHTML = `<div class="nb-entry-edit"><textarea class="nb-entry-input" data-nb-edit-input="${eid}" rows="2" aria-label="Текст записи">${esc(ent.summary)}</textarea><div class="nb-edit-actions"><button class="nb-edit-save" type="button" data-nb-edit-save="${eid}">✓ Сохранить</button><button class="nb-edit-cancel" type="button" data-nb-edit-cancel="${eid}">Отмена</button></div></div>`;
+    } else if (row.classList.contains('card')) {
+      if (row.classList.contains('card-editing')) return;
+      const textEl = row.querySelector('.summary-text');
+      if (!textEl) return;
+      row.classList.add('card-editing');
+      textEl.outerHTML = `<div class="card-edit"><textarea class="card-edit-input" data-nb-edit-input="${eid}" rows="3" aria-label="Текст записи">${esc(ent.summary)}</textarea><div class="nb-edit-actions"><button class="nb-edit-save" type="button" data-nb-edit-save="${eid}">✓ Сохранить</button><button class="nb-edit-cancel" type="button" data-nb-edit-cancel="${eid}">Отмена</button></div></div>`;
+    } else {
+      return;
+    }
+    const ta = row.querySelector('[data-nb-edit-input]');
+    if (ta) {
+      ta.addEventListener('input', () => editGrowInput(ta));
+      editGrowInput(ta);
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function entryEditCancel(row) {
+    if (!row) return;
+    const ta = row.querySelector('[data-nb-edit-input]');
+    const id = ta ? ta.dataset.nbEditInput : '';
+    const ent = state.journal.find((x) => String(x.id) === String(id));
+    if (row.classList.contains('nb-entry')) {
+      const wrap = row.querySelector('.nb-entry-edit');
+      if (wrap) wrap.outerHTML = `<div class="nb-entry-text">${esc(ent ? ent.summary : '')}</div>`;
+      row.classList.remove('nb-entry-editing');
+    } else if (row.classList.contains('card')) {
+      const wrap = row.querySelector('.card-edit');
+      if (wrap) wrap.outerHTML = `<div class="summary-text">${esc(ent ? ent.summary : '')}</div>`;
+      row.classList.remove('card-editing');
+    }
+  }
+
+  function entryEditSave(id, rawValue, row) {
+    const ent = state.journal.find((x) => String(x.id) === String(id));
+    if (!ent) return;
+    const text = str(rawValue).replace(/\r\n/g, '\n').trim();
+    if (!text) { toast('Текст записи не может быть пустым', 'info', 3000); return; }
+    if (text === ent.summary) { entryEditCancel(row); return; }
+    if (syncEnabled()) {
+      syncApi('POST', '/api/journal/' + encodeURIComponent(String(id)) + '/text', { summary: text })
+        .then((d) => { applyCloudState(d.state); toast('Запись сохранена', 'info', 2500); })
+        .catch((err) => toast('Не удалось сохранить запись: ' + ((err && err.message) || err), 'error', 5000));
+      return;
+    }
+    ent.summary = text;
+    saveState();
+    renderJournal();
+    updateDataStats();
+    toast('Запись сохранена', 'info', 2500);
+  }
+
   function notebookDayHtml(day) {
     const anchor = day.anchor;
     const id = esc(String(anchor.id));
@@ -1207,11 +1331,17 @@ ${buildTodayDigest()}
     const selIdx = nbStickerSel && String(nbStickerSel.pageId) === String(anchor.id) ? nbStickerSel.index : -1;
     const stickersHtml = stickers.map((st, i) => `<img class="nb-sticker${i === selIdx ? ' nb-sticker-sel' : ''}" data-nb-sticker="${i}" src="${esc(stickerUrl(st.idx))}" style="left:${(st.x * 100).toFixed(3)}%;top:${(st.y * 100).toFixed(3)}%;width:${(st.size * 100).toFixed(3)}%;transform:translate(-50%,-50%) rotate(${Number(st.rot) || 0}deg)" alt="" draggable="false" loading="lazy">`).join('');
     const pickerOpen = String(nbPickerPageId) === String(anchor.id);
-    const entriesHtml = day.entries.map((e) => `<div class="nb-entry" data-entry-id="${esc(String(e.id))}">
+    const entriesHtml = day.entries.map((e) => {
+      const eid = esc(String(e.id));
+      return `<div class="nb-entry" data-entry-id="${eid}">
           <span class="nb-time">${esc(fmtTime(e.createdAt) || '—')}</span>
           <div class="nb-entry-text">${esc(e.summary)}</div>
-          <button class="nb-entry-del" type="button" title="Удалить эту запись" aria-label="Удалить запись" data-del-journal="${esc(String(e.id))}">✕</button>
-        </div>`).join('');
+          <span class="nb-entry-acts">
+            <button class="nb-entry-edit-btn" type="button" title="Редактировать запись" aria-label="Редактировать запись" data-nb-edit="${eid}">✎</button>
+            <button class="nb-entry-del" type="button" title="Удалить эту запись" aria-label="Удалить запись" data-del-journal="${eid}">✕</button>
+          </span>
+        </div>`;
+    }).join('');
     return `<article class="nb-page${penOn ? ' nb-pen-on' : ''}" data-nb-id="${id}" data-nb-day="${esc(day.key)}">
       <div class="nb-holes" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
       <div class="nb-inner">
@@ -2284,6 +2414,8 @@ ${buildTodayDigest()}
       renderJournal();
     });
     ui.journalList.addEventListener('input', (e) => {
+      const editTa = e.target instanceof Element ? e.target.closest('[data-nb-edit-input]') : null;
+      if (editTa) { editGrowInput(editTa); return; }
       const ta = e.target instanceof Element ? e.target.closest('[data-nb-margin]') : null;
       if (!ta) return;
       const id = ta.dataset.nbMargin;
@@ -2292,9 +2424,37 @@ ${buildTodayDigest()}
       ent.margin = ta.value;
       nbQueueSave(id);
     });
+    ui.journalList.addEventListener('keydown', (e) => {
+      const ta = e.target instanceof Element ? e.target.closest('[data-nb-edit-input]') : null;
+      if (!ta) return;
+      const row = ta.closest('.nb-entry, .card');
+      if (e.key === 'Escape') { e.preventDefault(); entryEditCancel(row); return; }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        entryEditSave(ta.dataset.nbEditInput, ta.value, row);
+      }
+    });
     ui.journalList.addEventListener('click', (e) => {
       const target = e.target instanceof Element ? e.target : null;
       if (!target) return;
+      const editBtn = target.closest('[data-nb-edit], [data-edit-journal]');
+      if (editBtn) {
+        const row = editBtn.closest('.nb-entry, .card');
+        entryEditStart(row, editBtn.dataset.nbEdit || editBtn.dataset.editJournal);
+        return;
+      }
+      const editSaveBtn = target.closest('[data-nb-edit-save]');
+      if (editSaveBtn) {
+        const row = editSaveBtn.closest('.nb-entry, .card');
+        const ta = row ? row.querySelector('[data-nb-edit-input]') : null;
+        entryEditSave(editSaveBtn.dataset.nbEditSave, ta ? ta.value : '', row);
+        return;
+      }
+      const editCancelBtn = target.closest('[data-nb-edit-cancel]');
+      if (editCancelBtn) {
+        entryEditCancel(editCancelBtn.closest('.nb-entry, .card'));
+        return;
+      }
       const penBtn = target.closest('[data-nb-pen]');
       if (penBtn) {
         const id = penBtn.dataset.nbPen;
