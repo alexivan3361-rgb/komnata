@@ -839,6 +839,9 @@ input::placeholder { color: var(--muted); }
 /* ---------------- дневник-блокнот ---------------- */
 
 .nb-book { display: flex; flex-direction: column; gap: 26px; }
+.nb-sheet { overflow: hidden; }
+.nb-tools { position: relative; z-index: 5; }
+.nb-sticker-picker { position: relative; z-index: 5; }
 .nb-book-hint {
   font-size: 13px;
   color: var(--muted);
@@ -1136,3 +1139,52 @@ body.is-locked { overflow: hidden; }
   .nb-time { font-size: 16px; }
   .nb-entry-text { font-size: 20px; }
 }
+
+
+/* ---------------- папки «Парковки идей» ---------------- */
+
+.cat-add { border-style: dashed; color: var(--accent); border-color: rgba(123, 241, 196, 0.35); }
+.cat-add:hover { background: var(--accent-soft); }
+.cat-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; flex-wrap: wrap; }
+.cat-act { font-size: 12px; opacity: 0.88; }
+.cat-act-del { color: var(--danger); border-color: rgba(255, 107, 107, 0.35); }
+.cat-act-del:hover { background: rgba(255, 107, 107, 0.12); }
+
+/* ---------------- стикеры на листе ---------------- */
+
+.nb-stickers { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.nb-sticker {
+  position: absolute;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  filter: drop-shadow(0 3px 5px rgba(40, 30, 10, 0.28));
+  transition: filter 0.12s ease;
+}
+.nb-sticker:hover { filter: drop-shadow(0 5px 8px rgba(40, 30, 10, 0.4)); }
+.nb-sticker-drag { cursor: grabbing; }
+.nb-sticker-sel { outline: 2px dashed rgba(156, 34, 51, 0.75); outline-offset: 3px; }
+.nb-sticker-ctl { display: inline-flex; align-items: center; gap: 4px; }
+.nb-sticker-ctl[hidden] { display: none; }
+.nb-stick-btn { min-width: 32px; padding: 5px 8px; font-size: 14px; }
+.nb-stick-del { color: #9c2233; }
+.nb-sticker-open.active { background: #23304d; color: #f4ecd8; border-color: #23304d; }
+.nb-sticker-picker {
+  margin: 10px 0 2px 8px;
+  padding: 10px 10px 8px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.35);
+  border: 1px solid rgba(80, 60, 30, 0.22);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+}
+.nb-sticker-picker-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: #5c4a2a; margin-bottom: 8px; }
+.nb-sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(54px, 1fr)); gap: 6px; max-height: 236px; overflow-y: auto; padding-right: 2px; }
+.nb-sticker-item { border: none; background: transparent; padding: 3px; border-radius: 10px; cursor: pointer; line-height: 0; }
+.nb-sticker-item:hover { background: rgba(255, 255, 255, 0.6); }
+.nb-sticker-item img { width: 100%; aspect-ratio: 1 / 1; object-fit: contain; pointer-events: none; }
+.nb-sticker-note { grid-column: 1 / -1; font-size: 13px; color: #7a5c24; padding: 8px 2px; }

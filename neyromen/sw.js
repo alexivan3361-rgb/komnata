@@ -2,7 +2,7 @@
    Кэширует оболочку приложения, чтобы страница открывалась офлайн.
    Запросы к Gemini API (другой домен) идут напрямую в сеть. */
 
-const CACHE = 'neyromen-shell-v4';
+const CACHE = 'neyromen-shell-v5';
 const ASSETS = [
   './',
   './index.html',

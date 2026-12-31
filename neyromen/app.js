@@ -27,6 +27,8 @@
     { color: '#1d4e9e', label: 'Синие чернила' },
     { color: '#9c2233', label: 'Красные чернила' }
   ];
+  const STICKER_SET = 'luckmy';
+  const STICKER_MAX_PER_PAGE = 40;
 
   const BOT_NAME = 'Помощник Иванов НейроМен';
 
@@ -188,6 +190,40 @@
     return strokes.length ? { strokes } : null;
   }
 
+  function normalizeStickers(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const num = (v, def) => { const n = Number(v); return Number.isFinite(n) ? n : def; };
+    for (const it of list.slice(0, 60)) {
+      if (!it || typeof it !== 'object') continue;
+      const idx = Math.round(num(it.idx, -1));
+      if (idx < 0 || idx > 500) continue;
+      out.push({
+        idx,
+        x: Math.min(1, Math.max(0, num(it.x, 0.5))),
+        y: Math.min(1, Math.max(0, num(it.y, 0.5))),
+        size: Math.min(0.9, Math.max(0.04, num(it.size, 0.14))),
+        rot: Math.min(180, Math.max(-180, num(it.rot, 0)))
+      });
+    }
+    return out;
+  }
+
+  function normalizeFolders(list) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of asArray(list)) {
+      const name = str(raw).trim().slice(0, 60);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+      if (out.length >= 50) break;
+    }
+    return out;
+  }
+
   function diaryDateInfo(iso) {
     const d = new Date(iso);
     if (isNaN(d.getTime())) return { main: '—', weekday: '' };
@@ -207,6 +243,7 @@
       messages: [],
       journal: [],
       tasks: [],
+      folders: [],
       energyLog: [],
       ritualsLog: {}
     };
@@ -220,6 +257,7 @@
       summary: str(e && e.summary),
       margin: str(e && e.margin),
       drawing: normalizeDrawing(e && e.drawing),
+      stickers: normalizeStickers(e && e.stickers),
       isArchived: !!(e && (e.isArchived ?? e.is_archived)),
       createdAt: (e && (e.createdAt || e.created_at)) || new Date().toISOString()
     };
@@ -280,6 +318,7 @@
       messages: asArray(s.messages).map(normalizeMessage).filter((m) => m.content.trim()).slice(-MAX_STORED_MESSAGES),
       journal: asArray(s.journal).map(normalizeJournalEntry).filter((e) => e.summary.trim()),
       tasks: asArray(s.tasks).map(normalizeTask).filter((t) => t.title.trim()),
+      folders: normalizeFolders(s.folders),
       energyLog: asArray(s.energyLog).map((e) => ({
         id: (e && e.id != null) ? e.id : 0,
         energy: Number(e && e.energy) || 0,
@@ -352,7 +391,7 @@
   let cloudSignature = '';
 
   function cloudSig(ns) {
-    return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.energyLog, ns.ritualsLog]);
+    return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.folders, ns.energyLog, ns.ritualsLog]);
   }
 
   function applyCloudState(cloud, { skipIfSame = false, skipJournalRender = false } = {}) {
@@ -362,6 +401,7 @@
       messages: cloud.messages,
       journal: cloud.journal,
       tasks: cloud.tasks,
+      folders: cloud.folders,
       energyLog: cloud.energyLog,
       ritualsLog: cloud.ritualsLog
     });
@@ -372,16 +412,17 @@
     const keepMeta = {};
     for (const k of nbDirty) {
       const cur = state.journal.find((x) => String(x.id) === k);
-      if (cur) keepMeta[k] = { margin: cur.margin || '', drawing: cur.drawing || null };
+      if (cur) keepMeta[k] = { margin: cur.margin || '', drawing: cur.drawing || null, stickers: Array.isArray(cur.stickers) ? cur.stickers : [] };
     }
     state.user = ns.user;
     state.messages = ns.messages;
     state.journal = ns.journal;
     for (const k in keepMeta) {
       const ent = state.journal.find((x) => String(x.id) === k);
-      if (ent) { ent.margin = keepMeta[k].margin; ent.drawing = keepMeta[k].drawing; }
+      if (ent) { ent.margin = keepMeta[k].margin; ent.drawing = keepMeta[k].drawing; ent.stickers = keepMeta[k].stickers; }
     }
     state.tasks = ns.tasks;
+    state.folders = ns.folders;
     state.energyLog = ns.energyLog;
     state.ritualsLog = ns.ritualsLog;
     saveState();
@@ -436,14 +477,100 @@
 
   function getInboxCategories() {
     const map = new Map();
+    for (const raw of asArray(state.folders)) {
+      const name = str(raw).trim();
+      if (name) map.set(name.toLowerCase(), { name, count: 0, user: true });
+    }
     for (const e of state.journal) {
       if (e.entryType !== 'inbox') continue;
-      const name = (e.category || '').trim() || 'Общее';
-      map.set(name, (map.get(name) || 0) + 1);
+      const raw = (e.category || '').trim();
+      const name = raw || 'Общее';
+      const key = name.toLowerCase();
+      if (!map.has(key)) map.set(key, { name: raw || 'Общее', count: 0, user: false });
+      map.get(key).count++;
     }
-    return [...map.entries()]
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ru'));
+    return [...map.values()].sort((a, b) => b.count - a.count || Number(b.user) - Number(a.user) || a.name.localeCompare(b.name, 'ru'));
+  }
+
+  /* ---------------- Папки «Парковки идей» ---------------- */
+
+  function folderExists(name) {
+    const key = str(name).trim().toLowerCase();
+    if (!key) return false;
+    if (asArray(state.folders).some((f) => str(f).trim().toLowerCase() === key)) return true;
+    return state.journal.some((e) => e.entryType === 'inbox' && ((str(e.category).trim() || 'Общее').toLowerCase() === key));
+  }
+
+  function folderAdd(rawName) {
+    const name = str(rawName).trim().slice(0, 60);
+    if (!name) { toast('Пустое имя папки', 'info', 2500); return; }
+    if (folderExists(name)) { toast('Такая папка уже есть', 'info', 2500); return; }
+    if (syncEnabled()) {
+      syncApi('POST', '/api/folders', { name })
+        .then((d) => { applyCloudState(d.state); journalFilter.type = 'inbox'; journalFilter.category = name; renderJournal(); toast('Папка «' + name + '» создана — ИИ будет в неё раскладывать идеи', 'info', 3500); })
+        .catch((err) => toast('Не удалось создать папку: ' + ((err && err.message) || err), 'error', 5000));
+      return;
+    }
+    if (!Array.isArray(state.folders)) state.folders = [];
+    state.folders.push(name);
+    saveState();
+    journalFilter.type = 'inbox';
+    journalFilter.category = name;
+    renderJournal();
+    toast('Папка «' + name + '» создана — ИИ будет в неё раскладывать идеи', 'info', 3500);
+  }
+
+  function folderRename(rawFrom, rawTo) {
+    const from = str(rawFrom).trim();
+    const to = str(rawTo).trim().slice(0, 60);
+    if (!from || !to) { toast('Пустое имя папки', 'info', 2500); return; }
+    const keyFrom = from.toLowerCase();
+    const keyTo = to.toLowerCase();
+    if (keyFrom === keyTo) return;
+    if (folderExists(to)) { toast('Такая папка уже есть', 'info', 2500); return; }
+    if (syncEnabled()) {
+      syncApi('POST', '/api/folders/rename', { from, to })
+        .then((d) => { applyCloudState(d.state); if (journalFilter.category === from) journalFilter.category = to; renderJournal(); toast('Папка переименована', 'info', 2500); })
+        .catch((err) => toast('Не удалось переименовать папку: ' + ((err && err.message) || err), 'error', 5000));
+      return;
+    }
+    let found = false;
+    const next = [];
+    for (const f of asArray(state.folders)) {
+      if (str(f).toLowerCase() === keyFrom) { found = true; next.push(to); }
+      else next.push(f);
+    }
+    state.folders = normalizeFolders(next);
+    for (const e of state.journal) {
+      if (e.entryType !== 'inbox') continue;
+      if (((e.category || '').trim() || 'Общее').toLowerCase() === keyFrom) { e.category = to; found = true; }
+    }
+    if (!found) { toast('Папка не найдена', 'info', 2500); renderJournal(); return; }
+    saveState();
+    if (journalFilter.category === from) journalFilter.category = to;
+    renderJournal();
+    toast('Папка переименована', 'info', 2500);
+  }
+
+  function folderDelete(rawName) {
+    const name = str(rawName).trim();
+    if (!name) return;
+    if (syncEnabled()) {
+      syncApi('POST', '/api/folders/delete', { name })
+        .then((d) => { applyCloudState(d.state); journalFilter.category = 'all'; renderJournal(); toast('Папка удалена, идеи — в «Общем»', 'info', 3000); })
+        .catch((err) => toast('Не удалось удалить папку: ' + ((err && err.message) || err), 'error', 5000));
+      return;
+    }
+    const key = name.toLowerCase();
+    state.folders = asArray(state.folders).filter((f) => str(f).toLowerCase() !== key);
+    for (const e of state.journal) {
+      if (e.entryType !== 'inbox') continue;
+      if (((e.category || '').trim() || 'Общее').toLowerCase() === key) e.category = '';
+    }
+    saveState();
+    journalFilter.category = 'all';
+    renderJournal();
+    toast('Папка удалена, идеи — в «Общем»', 'info', 3000);
   }
 
   function addJournalEntry(summary, entryType = 'diary', category = '', createdAt = null) {
@@ -454,6 +581,7 @@
       summary: str(summary).trim(),
       margin: '',
       drawing: null,
+      stickers: [],
       isArchived: false,
       createdAt: createdAt || new Date().toISOString()
     };
@@ -593,9 +721,9 @@ ${buildTodayDigest()}
 
 2. Правила для «Журнала» и «Парковки идей» (блок journal_json):
 - Если пользователь произносит фразу вроде «запись в дневник» / «запиши в дневник» ИЛИ рассказывает о событиях прошедшего дня / встречах / сделанных делах -> установи \`"type": "diary"\`, \`"category": ""\`. Сделай не пересказ, а развёрнутую дневниковую запись от первого лица: 4–6 живых, литературных предложений (минимум четыре — одна короткая фраза не подойдёт), тёплый человеческий тон, без канцелярита, без списков и без слов «запись в дневник». Опирайся на слова пользователя И на факты «Сводки за сегодня»: упомяни, что сделано и что осталось, уровень энергии, события дня и его итог/настроение. Сохрани смысл и оценку пользователя («доволен», «устал», «насыщенно» и т. п.). Не выдумывай события и цифры, которых нет ни в словах пользователя, ни в сводке; если данных мало — раскрывай только сказанное. Пример: пользователь: «Запиши в дневник. День прошёл насыщенно, энергия на нуле, но я доволен», сводка: выполнены задачи «Подточить ножи» и «Вынести мусор», энергия 3/10. Запись: «День выдался насыщенным: наконец закрыл дела, которые тянулись с утра, — наточил ножи и вынес мусор. К вечеру энергия почти на нуле, всего 3 из 10, но на душе легко: главное сделано, и я доволен этим днём.»
-- Если пользователь делится идеей, шуткой, мыслью на будущее, заметкой по теме (книга, семья, дом/ремонт, работа и т. п.) без точного срока -> установи \`"type": "inbox"\`. САМ определи короткое и понятное название тематического раздела \`"category"\`.
-  - Сначала проверь существующие разделы (${catsStr}): если по смыслу подходит существующий раздел — ОБЯЗАТЕЛЬНО используй его точное название, чтобы не плодить дубли.
-  - Если подходящего раздела нет — создай новый короткий раздел с заглавной буквы (например: "Идеи для книги", "Шутки", "Семья", "Дом и участок", "Работа").
+- Если пользователь делится идеей, шуткой, мыслью на будущее, заметкой по теме (книга, семья, дом/ремонт, работа и т. п.) без точного срока -> установи \`"type": "inbox"\`. Определи тематическую папку идеи в \`"category"\`.
+  - Папки в «Парковке идей» уже заведены (${catsStr}). Это главный ориентир: если идея по смыслу подходит хотя бы к одной из этих папок — ОБЯЗАТЕЛЬНО поставь её точное название (буква в букву, без дублей и синонимов).
+  - Если ни одна существующая папка не подходит по смыслу — тогда придумай новую короткую папку с заглавной буквы (например: "Идеи для книги", "Шутки", "Семья", "Дом и участок", "Работа").
   - В \`"summary"\` сохрани аккуратно сформулированную, читаемую саму идею или заметку.
 
 Формат блока:
@@ -893,10 +1021,13 @@ ${buildTodayDigest()}
       if (journalFilter.category !== 'all' && !cats.some((c) => c.name === journalFilter.category)) {
         journalFilter.category = 'all';
       }
+      const selCat = journalFilter.category !== 'all' && journalFilter.category !== 'Общее';
       ui.catBar.hidden = false;
       ui.catBar.innerHTML =
         `<button class="cat-pill ${journalFilter.category === 'all' ? 'active' : ''}" type="button" data-cat="all">Все разделы</button>` +
-        cats.map((c) => `<button class="cat-pill ${journalFilter.category === c.name ? 'active' : ''}" type="button" data-cat="${esc(c.name)}">📁 ${esc(c.name)} (${c.count})</button>`).join('');
+        cats.map((c) => `<button class="cat-pill ${journalFilter.category === c.name ? 'active' : ''}" type="button" data-cat="${esc(c.name)}" title="${c.user ? 'Папка создана вручную — ИИ раскладывает идеи по ней' : 'Раздел из записей'}">${c.user ? '📂' : '📁'} ${esc(c.name)} (${c.count})</button>`).join('') +
+        `<button class="cat-pill cat-add" type="button" data-cat-add title="Создать папку — ИИ будет раскладывать идеи по ней">＋ Папка</button>` +
+        (selCat ? `<span class="cat-actions"><button class="cat-pill cat-act" type="button" data-cat-rename title="Переименовать папку">✎ Переименовать</button><button class="cat-pill cat-act cat-act-del" type="button" data-cat-delete title="Удалить папку">🗑 Удалить</button></span>` : '');
     } else {
       ui.catBar.hidden = true;
       ui.catBar.innerHTML = '';
@@ -947,6 +1078,10 @@ ${buildTodayDigest()}
   let nbPen = { id: null, color: NOTE_INKS[0].color, eraser: false };
   let nbSaveQueue = {};
   let nbDirty = new Set();
+  let nbPickerPageId = null;
+  let nbStickerSel = null;
+  let stickerPack = null;
+  let stickerPackLoading = null;
 
   function pluralRu(n, forms) {
     const a = Math.abs(n) % 100;
@@ -997,23 +1132,28 @@ ${buildTodayDigest()}
       const anchor = list[0];
       const margins = [];
       const strokes = [];
+      const stickers = [];
       for (const e of list) {
         const m = str(e.margin).trim();
         if (m) margins.push(m);
         if (e.drawing && Array.isArray(e.drawing.strokes) && e.drawing.strokes.length) strokes.push(...e.drawing.strokes);
+        if (Array.isArray(e.stickers) && e.stickers.length) stickers.push(...e.stickers);
       }
       const newMargin = margins.join('\n');
       const newDrawing = strokes.length ? { strokes } : null;
-      if (str(anchor.margin) !== newMargin || JSON.stringify(anchor.drawing || null) !== JSON.stringify(newDrawing)) {
+      const newStickers = stickers;
+      if (str(anchor.margin) !== newMargin || JSON.stringify(anchor.drawing || null) !== JSON.stringify(newDrawing) || JSON.stringify(Array.isArray(anchor.stickers) ? anchor.stickers : []) !== JSON.stringify(newStickers)) {
         anchor.margin = newMargin;
         anchor.drawing = newDrawing;
+        anchor.stickers = newStickers;
         changed.add(String(anchor.id));
       }
       for (let i = 1; i < list.length; i++) {
         const e = list[i];
-        if (str(e.margin) || e.drawing) {
+        if (str(e.margin) || e.drawing || (Array.isArray(e.stickers) && e.stickers.length)) {
           e.margin = '';
           e.drawing = null;
+          e.stickers = [];
           changed.add(String(e.id));
         }
       }
@@ -1040,7 +1180,7 @@ ${buildTodayDigest()}
   function diaryMetaSuccessor(id) {
     const ent = state.journal.find((x) => String(x.id) === String(id));
     if (!ent || ent.entryType !== 'diary') return null;
-    const hasMeta = str(ent.margin).trim() || ent.drawing;
+    const hasMeta = str(ent.margin).trim() || ent.drawing || (Array.isArray(ent.stickers) && ent.stickers.length);
     if (!hasMeta) return null;
     const key = diaryDayKey(ent.createdAt);
     const rest = state.journal.filter((x) => String(x.id) !== String(id) && x.entryType === 'diary' && diaryDayKey(x.createdAt) === key);
@@ -1051,7 +1191,10 @@ ${buildTodayDigest()}
     const strokes = [];
     if (target.drawing && Array.isArray(target.drawing.strokes)) strokes.push(...target.drawing.strokes);
     if (ent.drawing && Array.isArray(ent.drawing.strokes)) strokes.push(...ent.drawing.strokes);
-    return { target, margin: margins.join('\n'), drawing: strokes.length ? { strokes } : null };
+    const stickers = [];
+    if (Array.isArray(target.stickers)) stickers.push(...target.stickers);
+    if (Array.isArray(ent.stickers)) stickers.push(...ent.stickers);
+    return { target, margin: margins.join('\n'), drawing: strokes.length ? { strokes } : null, stickers };
   }
 
   function notebookDayHtml(day) {
@@ -1060,6 +1203,10 @@ ${buildTodayDigest()}
     const penOn = String(nbPen.id) === String(anchor.id);
     const d = day.date;
     const countLabel = `${day.entries.length} ${pluralRu(day.entries.length, ['запись', 'записи', 'записей'])}`;
+    const stickers = Array.isArray(anchor.stickers) ? anchor.stickers : [];
+    const selIdx = nbStickerSel && String(nbStickerSel.pageId) === String(anchor.id) ? nbStickerSel.index : -1;
+    const stickersHtml = stickers.map((st, i) => `<img class="nb-sticker${i === selIdx ? ' nb-sticker-sel' : ''}" data-nb-sticker="${i}" src="${esc(stickerUrl(st.idx))}" style="left:${(st.x * 100).toFixed(3)}%;top:${(st.y * 100).toFixed(3)}%;width:${(st.size * 100).toFixed(3)}%;transform:translate(-50%,-50%) rotate(${Number(st.rot) || 0}deg)" alt="" draggable="false" loading="lazy">`).join('');
+    const pickerOpen = String(nbPickerPageId) === String(anchor.id);
     const entriesHtml = day.entries.map((e) => `<div class="nb-entry" data-entry-id="${esc(String(e.id))}">
           <span class="nb-time">${esc(fmtTime(e.createdAt) || '—')}</span>
           <div class="nb-entry-text">${esc(e.summary)}</div>
@@ -1080,6 +1227,7 @@ ${buildTodayDigest()}
             <span class="nb-margin-label">на полях</span>
             <textarea class="nb-margin-input" data-nb-margin="${id}" rows="2" placeholder="заметка на полях…" aria-label="Заметка на полях">${esc(anchor.margin || '')}</textarea>
           </aside>
+          <div class="nb-stickers" data-nb-stickers="${id}">${stickersHtml}</div>
           <canvas class="nb-canvas${penOn ? ' nb-canvas-active' : ''}" data-nb-canvas="${id}" aria-label="Рисунок на странице"></canvas>
         </div>
         <div class="nb-tools">
@@ -1089,6 +1237,21 @@ ${buildTodayDigest()}
             <button class="nb-tool nb-eraser${nbPen.eraser ? ' active' : ''}" type="button" data-nb-eraser="${id}" title="Ластик" aria-label="Ластик">🧽</button>
             <button class="nb-tool" type="button" data-nb-clear="${id}" title="Стереть весь рисунок на листе">Очистить лист</button>
           </span>
+          <button class="nb-tool nb-sticker-open${pickerOpen ? ' active' : ''}" type="button" data-nb-sticker-open="${id}" title="Приклеить стикер из набора Luck3">😊 Стикер</button>
+          <span class="nb-sticker-ctl" data-nb-sticker-ctl="${id}"${selIdx >= 0 ? '' : ' hidden'}>
+            <button class="nb-tool nb-stick-btn" type="button" data-nbstick-act="small" title="Меньше">−</button>
+            <button class="nb-tool nb-stick-btn" type="button" data-nbstick-act="big" title="Больше">＋</button>
+            <button class="nb-tool nb-stick-btn" type="button" data-nbstick-act="rotl" title="Повернуть влево">⟲</button>
+            <button class="nb-tool nb-stick-btn" type="button" data-nbstick-act="rotr" title="Повернуть вправо">⟳</button>
+            <button class="nb-tool nb-stick-btn nb-stick-del" type="button" data-nbstick-act="del" title="Убрать стикер">✕</button>
+          </span>
+        </div>
+        <div class="nb-sticker-picker" data-nb-picker="${id}"${pickerOpen ? '' : ' hidden'}>
+          <div class="nb-sticker-picker-head">
+            <span>Стикеры Luck3 — нажмите, чтобы приклеить на лист, потом перетащите</span>
+            <button class="nb-tool" type="button" data-nb-sticker-close="${id}">Скрыть</button>
+          </div>
+          <div class="nb-sticker-grid" data-nb-sticker-grid="${id}"></div>
         </div>
       </div>
     </article>`;
@@ -1097,13 +1260,186 @@ ${buildTodayDigest()}
   function renderNotebook(items) {
     const days = groupDiaryByDay(items);
     if (nbPen.id && !days.some((d) => String(d.anchor.id) === String(nbPen.id))) nbPen.id = null;
+    if (nbPickerPageId && !days.some((d) => String(d.anchor.id) === String(nbPickerPageId))) nbPickerPageId = null;
+    if (nbStickerSel && !days.some((d) => String(d.anchor.id) === String(nbStickerSel.pageId))) nbStickerSel = null;
     ui.journalList.innerHTML = `<div class="nb-book">
-      <div class="nb-book-hint">✒️ Дневник как блокнот: один лист — один день. Записи дня идут по времени сверху вниз; можно писать на полях и рисовать ручкой прямо на листе.</div>
+      <div class="nb-book-hint">✒️ Дневник как блокнот: один лист — один день. Записи дня идут по времени сверху вниз; можно писать на полях, рисовать ручкой и клеить стикеры.</div>
       ${days.map(notebookDayHtml).join('')}
     </div>`;
     requestAnimationFrame(() => {
       $$('.nb-canvas', ui.journalList).forEach(nbAttachCanvas);
+      $$('.nb-page', ui.journalList).forEach(nbAttachStickers);
+      if (nbPickerPageId) {
+        const pageEl = ui.journalList.querySelector('.nb-page[data-nb-id="' + String(nbPickerPageId) + '"]');
+        if (pageEl) fillStickerPicker(pageEl);
+      }
     });
+  }
+
+  /* ---------------- Стикеры Luck3 ---------------- */
+
+  function stickerBase() {
+    return (str(state.settings.syncUrl).trim() || DEFAULT_SYNC_URL).replace(/\/+$/, '') || DEFAULT_SYNC_URL;
+  }
+
+  function stickerUrl(idx) {
+    return stickerBase() + '/api/stickers/' + STICKER_SET + '/' + encodeURIComponent(String(idx));
+  }
+
+  function renderStickerGrid(grid) {
+    if (!stickerPack || !Array.isArray(stickerPack.stickers)) return;
+    grid.dataset.loaded = '1';
+    grid.innerHTML = stickerPack.stickers.map((st) => `<button class="nb-sticker-item" type="button" data-nb-sticker-pick="${st.i}" title="${esc(st.emoji || '')}"><img src="${esc(stickerUrl(st.i))}" alt="${esc(st.emoji || '')}" loading="lazy" draggable="false"></button>`).join('');
+  }
+
+  function fillStickerPicker(pageEl) {
+    const grid = pageEl.querySelector('.nb-sticker-grid');
+    if (!grid) return;
+    if (grid.dataset.loaded === '1' || grid.dataset.loaded === 'loading') return;
+    if (stickerPack) { renderStickerGrid(grid); return; }
+    grid.dataset.loaded = 'loading';
+    grid.innerHTML = '<div class="nb-sticker-note">Загружаю стикеры…</div>';
+    if (!stickerPackLoading) {
+      stickerPackLoading = fetch(stickerBase() + '/api/stickers/' + STICKER_SET)
+        .then((r) => r.json())
+        .then((data) => {
+          if (!data || !data.ok || !data.set || !Array.isArray(data.set.stickers)) throw new Error((data && data.error) || 'нет данных');
+          stickerPack = data.set;
+          return stickerPack;
+        })
+        .finally(() => { stickerPackLoading = null; });
+    }
+    stickerPackLoading
+      .then(() => {
+        $$('.nb-sticker-grid', ui.journalList).forEach((g) => { if (g.dataset.loaded !== '1') { g.dataset.loaded = ''; renderStickerGrid(g); } });
+      })
+      .catch(() => {
+        $$('.nb-sticker-grid', ui.journalList).forEach((g) => {
+          g.dataset.loaded = '';
+          g.innerHTML = '<div class="nb-sticker-note">Не удалось загрузить стикеры — нужна связь с интернетом. Нажмите «Стикер» ещё раз, чтобы повторить.</div>';
+        });
+      });
+  }
+
+  function nbAttachStickers(pageEl) {
+    const id = pageEl.dataset.nbId;
+    const layer = pageEl.querySelector('.nb-stickers');
+    if (!layer) return;
+    const sheet = pageEl.querySelector('.nb-sheet');
+    layer.addEventListener('pointerdown', (ev) => {
+      const el = ev.target instanceof Element ? ev.target.closest('.nb-sticker') : null;
+      if (!el) return;
+      if (String(nbPen.id) === String(id)) return;
+      const entry = state.journal.find((x) => String(x.id) === String(id));
+      if (!entry || !Array.isArray(entry.stickers)) return;
+      const si = Number(el.dataset.nbSticker);
+      const st = entry.stickers[si];
+      if (!st) return;
+      ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      nbStickerSel = { pageId: String(id), index: si };
+      nbUpdateStickerUi(pageEl);
+      const rect = sheet.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const sx = st.x;
+      const sy = st.y;
+      el.classList.add('nb-sticker-drag');
+      const move = (me) => {
+        if (me.pointerId !== ev.pointerId) return;
+        st.x = clamp01(sx + (me.clientX - startX) / Math.max(1, rect.width));
+        st.y = clamp01(sy + (me.clientY - startY) / Math.max(1, rect.height));
+        el.style.left = (st.x * 100) + '%';
+        el.style.top = (st.y * 100) + '%';
+      };
+      const up = (ue) => {
+        if (ue.pointerId !== ev.pointerId) return;
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        el.classList.remove('nb-sticker-drag');
+        nbQueueSave(id);
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  }
+
+  function nbUpdateStickerUi(pageEl) {
+    if (!pageEl) {
+      if (!nbStickerSel) return;
+      pageEl = ui.journalList.querySelector('.nb-page[data-nb-id="' + String(nbStickerSel.pageId) + '"]');
+      if (!pageEl) return;
+    }
+    const id = pageEl.dataset.nbId;
+    const sel = nbStickerSel && String(nbStickerSel.pageId) === String(id) ? nbStickerSel.index : -1;
+    const ctl = pageEl.querySelector('[data-nb-sticker-ctl]');
+    if (ctl) ctl.hidden = sel < 0;
+    $$('.nb-sticker', pageEl).forEach((el) => el.classList.toggle('nb-sticker-sel', Number(el.dataset.nbSticker) === sel));
+  }
+
+  function nbAddSticker(pageEl, idx) {
+    const id = pageEl.dataset.nbId;
+    const entry = state.journal.find((x) => String(x.id) === String(id));
+    if (!entry) return;
+    if (!Array.isArray(entry.stickers)) entry.stickers = [];
+    if (entry.stickers.length >= STICKER_MAX_PER_PAGE) { toast('На листе уже максимум стикеров', 'info', 3000); return; }
+    const n = entry.stickers.length;
+    const st = {
+      idx: Math.max(0, Math.round(Number(idx) || 0)),
+      x: clamp01(0.5 + ((n % 4) - 1.5) * 0.13),
+      y: clamp01(0.42 + (Math.floor(n / 4) % 3) * 0.13),
+      size: 0.16,
+      rot: (n % 2 ? 6 : -5)
+    };
+    entry.stickers.push(st);
+    const layer = pageEl.querySelector('.nb-stickers');
+    if (layer) {
+      const img = document.createElement('img');
+      img.className = 'nb-sticker';
+      img.dataset.nbSticker = String(n);
+      img.src = stickerUrl(st.idx);
+      img.alt = '';
+      img.draggable = false;
+      img.style.left = (st.x * 100) + '%';
+      img.style.top = (st.y * 100) + '%';
+      img.style.width = (st.size * 100) + '%';
+      img.style.transform = `translate(-50%,-50%) rotate(${st.rot}deg)`;
+      layer.appendChild(img);
+    }
+    nbStickerSel = { pageId: String(id), index: n };
+    nbUpdateStickerUi(pageEl);
+    nbQueueSave(id);
+  }
+
+  function nbStickerAct(act) {
+    if (!nbStickerSel) return;
+    const id = String(nbStickerSel.pageId);
+    const pageEl = ui.journalList.querySelector('.nb-page[data-nb-id="' + id + '"]');
+    const entry = state.journal.find((x) => String(x.id) === id);
+    if (!pageEl || !entry || !Array.isArray(entry.stickers)) return;
+    const si = nbStickerSel.index;
+    const st = entry.stickers[si];
+    if (!st) return;
+    if (act === 'del') {
+      entry.stickers.splice(si, 1);
+      nbStickerSel = null;
+      nbQueueSave(id);
+      renderJournal();
+      return;
+    }
+    if (act === 'big') st.size = Math.min(0.9, +(st.size * 1.15).toFixed(4));
+    else if (act === 'small') st.size = Math.max(0.05, +(st.size / 1.15).toFixed(4));
+    else if (act === 'rotl') st.rot = ((st.rot - 15 + 540) % 360) - 180;
+    else if (act === 'rotr') st.rot = ((st.rot + 15 + 540) % 360) - 180;
+    else return;
+    const img = $$('.nb-sticker', pageEl).find((el) => Number(el.dataset.nbSticker) === si);
+    if (img) {
+      img.style.width = (st.size * 100) + '%';
+      img.style.transform = `translate(-50%,-50%) rotate(${st.rot}deg)`;
+    }
+    nbQueueSave(id);
   }
 
   function applyPenUi() {
@@ -1249,19 +1585,19 @@ ${buildTodayDigest()}
     nbDirty.delete(key);
     if (!e) return;
     if (syncEnabled()) {
-      syncApi('POST', '/api/journal/' + encodeURIComponent(key) + '/meta', { margin: e.margin || '', drawing: e.drawing || null })
+      syncApi('POST', '/api/journal/' + encodeURIComponent(key) + '/meta', { margin: e.margin || '', drawing: e.drawing || null, stickers: Array.isArray(e.stickers) ? e.stickers : [] })
         .then((d) => {
           if (!d || !d.state) return;
           const beforeIds = state.journal.map((x) => String(x.id)).join(',');
           const keep = {};
           for (const k of nbDirty) {
             const cur = state.journal.find((x) => String(x.id) === k);
-            if (cur) keep[k] = { margin: cur.margin || '', drawing: cur.drawing || null };
+            if (cur) keep[k] = { margin: cur.margin || '', drawing: cur.drawing || null, stickers: Array.isArray(cur.stickers) ? cur.stickers : [] };
           }
           applyCloudState(d.state, { skipJournalRender: true });
           for (const k in keep) {
             const ent = state.journal.find((x) => String(x.id) === k);
-            if (ent) { ent.margin = keep[k].margin; ent.drawing = keep[k].drawing; }
+            if (ent) { ent.margin = keep[k].margin; ent.drawing = keep[k].drawing; ent.stickers = keep[k].stickers; }
           }
           const afterIds = state.journal.map((x) => String(x.id)).join(',');
           if (beforeIds !== afterIds && !Object.keys(keep).length) renderJournal();
@@ -1738,6 +2074,7 @@ ${buildTodayDigest()}
       messages: state.messages,
       journal: state.journal,
       tasks: state.tasks,
+      folders: state.folders,
       energyLog: state.energyLog,
       ritualsLog: state.ritualsLog
     };
@@ -1906,7 +2243,28 @@ ${buildTodayDigest()}
       renderJournal();
     }));
     ui.catBar.addEventListener('click', (e) => {
-      const pill = e.target instanceof Element ? e.target.closest('[data-cat]') : null;
+      const target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      if (target.closest('[data-cat-add]')) {
+        const name = window.prompt('Название новой папки (ИИ будет раскладывать в неё идеи):', '');
+        if (name !== null) folderAdd(name);
+        return;
+      }
+      if (target.closest('[data-cat-rename]')) {
+        const from = journalFilter.category;
+        if (!from || from === 'all') return;
+        const to = window.prompt('Новое название папки:', from);
+        if (to !== null) folderRename(from, to);
+        return;
+      }
+      if (target.closest('[data-cat-delete]')) {
+        const name = journalFilter.category;
+        if (!name || name === 'all') return;
+        if (!confirm('Удалить папку «' + name + '»? Идеи из неё переедут в «Общее».')) return;
+        folderDelete(name);
+        return;
+      }
+      const pill = target.closest('[data-cat]');
       if (!pill) return;
       journalFilter.category = pill.dataset.cat;
       renderJournal();
@@ -1969,6 +2327,40 @@ ${buildTodayDigest()}
         nbQueueSave(id);
         return;
       }
+      const stickerOpen = target.closest('[data-nb-sticker-open]');
+      if (stickerOpen) {
+        const sid = String(stickerOpen.dataset.nbStickerOpen);
+        const pageEl = stickerOpen.closest('.nb-page');
+        const panel = pageEl && pageEl.querySelector('.nb-sticker-picker');
+        if (!panel) return;
+        const willOpen = panel.hidden;
+        panel.hidden = !willOpen;
+        stickerOpen.classList.toggle('active', willOpen);
+        nbPickerPageId = willOpen ? sid : null;
+        if (willOpen && pageEl) fillStickerPicker(pageEl);
+        return;
+      }
+      const stickerClose = target.closest('[data-nb-sticker-close]');
+      if (stickerClose) {
+        const pageEl = stickerClose.closest('.nb-page');
+        const panel = pageEl && pageEl.querySelector('.nb-sticker-picker');
+        if (panel) panel.hidden = true;
+        const openBtn = pageEl && pageEl.querySelector('[data-nb-sticker-open]');
+        if (openBtn) openBtn.classList.remove('active');
+        nbPickerPageId = null;
+        return;
+      }
+      const stickerPick = target.closest('[data-nb-sticker-pick]');
+      if (stickerPick) {
+        const pageEl = stickerPick.closest('.nb-page');
+        if (pageEl) nbAddSticker(pageEl, Number(stickerPick.dataset.nbStickerPick));
+        return;
+      }
+      const stickAct = target.closest('[data-nbstick-act]');
+      if (stickAct) {
+        nbStickerAct(stickAct.dataset.nbstickAct);
+        return;
+      }
       const btn = target.closest('[data-del-journal]');
       if (!btn) return;
       if (!confirm('Удалить запись?')) return;
@@ -1976,7 +2368,7 @@ ${buildTodayDigest()}
       if (syncEnabled()) {
         const succ = diaryMetaSuccessor(id);
         const delPromise = succ
-          ? syncApi('POST', '/api/journal/' + encodeURIComponent(succ.target.id) + '/meta', { margin: succ.margin, drawing: succ.drawing })
+          ? syncApi('POST', '/api/journal/' + encodeURIComponent(succ.target.id) + '/meta', { margin: succ.margin, drawing: succ.drawing, stickers: succ.stickers })
               .then(() => syncApi('DELETE', '/api/journal/' + encodeURIComponent(id)))
           : syncApi('DELETE', '/api/journal/' + encodeURIComponent(id));
         delPromise
@@ -1987,7 +2379,7 @@ ${buildTodayDigest()}
       const idx = state.journal.findIndex((x) => String(x.id) === String(id));
       if (idx !== -1) {
         const succ = diaryMetaSuccessor(id);
-        if (succ) { succ.target.margin = succ.margin; succ.target.drawing = succ.drawing; }
+        if (succ) { succ.target.margin = succ.margin; succ.target.drawing = succ.drawing; succ.target.stickers = succ.stickers; }
         state.journal.splice(idx, 1);
         saveState();
         renderJournal();
