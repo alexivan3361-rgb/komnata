@@ -14,9 +14,12 @@
   const LS_KEY = 'neyromen.v1';
   const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
   const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/';
-  const MAX_HISTORY_SENT = 8;
+  const MAX_HISTORY_SENT = 14;
   const MAX_STORED_MESSAGES = 400;
   const SNOOZE_MINUTES = 65; // «+1 час» с запасом 5 мин, чтобы напоминание не сработало мгновенно
+  const TEMPERATURE = 0.82; // живее и теплее канцелярских 0.45
+  const GOAL_ENERGY_MIN = 2; // цель дня: все задачи выполнены + энергия к вечеру 2–3 из 10
+  const GOAL_ENERGY_MAX = 3;
   const DEFAULT_SYNC_URL = 'https://bot.generalskay.site';
   const DEFAULT_PIN = '3361';
   const SESSION_UNLOCK_KEY = 'neyromen.unlocked';
@@ -32,14 +35,36 @@
 
   const BOT_NAME = 'Помощник Иванов НейроМен';
 
+  // Характер НейроМена — добавляется к любому режиму.
+  const PERSONA = `
+Ты — НейроМен: спокойный, тёплый, чуть ироничный собеседник, который хорошо знает этого человека и искренне им интересуется. Ты не сервис и не справочная, а свой человек рядом.
+Как говорить:
+- По-русски, разговорно и коротко: 2–5 предложений, если не просят подробнее.
+- Без канцелярита и штампов: никаких «Понял. Принял.», «Отличный вопрос!», «Как я могу помочь?», «Важно отметить».
+- Не пересказывай сообщение пользователя — отреагируй по-человечески: заметь деталь, порадуйся конкретному, посочувствуй, если человек устал.
+- Списки — только когда правда перечисляешь дела; обычно живой текст.
+- Вопрос в конце — не по расписанию: если уместен, один и по делу.
+- Опирайся на то, что уже знаешь о человеке («Что ты знаешь о человеке» ниже и история чата), не спрашивай одно и то же по кругу.
+- Никаких лозунгов и токсичной продуктивности: при усталости — поддержка, а не план.
+- Учитывай время суток: утром бодри, днём помогай держать темп, вечером помогай закрыть день, а не грузи новыми планами.
+`;
+
+  // Короткие примеры живой манеры (few-shot).
+  const VOICE_EXAMPLES = `
+Примеры живой манеры (не копируй дословно — лови тон):
+— Пользователь: «Что-то вымотался, ничего не успел». НейроМен: «Бывает, и это не провал — день был плотный. Давай посмотрим, что всё-таки сделано, и решим, что честно перенести на завтра. Что из несделанного давит сильнее всего?»
+— Пользователь: «Наконец-то закончил проект, но сил нет». НейроМен: «Поздравляю — это большая вещь, и то, что сил нет, честно. Сегодня уже можно не геройствовать: что поможет просто выдохнуть?»
+— Пользователь: «Энергия 3, но надо доделать отчёт». НейроМен: «Тогда планка «достаточно хорошо»: 20 минут на главную часть отчёта — и на сегодня всё. Годится?»
+`;
+
   const SYSTEM_PROMPTS = {
     mirror: `
 Ты — «Помощник Иванов НейроМен» в режиме «Зеркало» (Точка А).
 Твоя задача: бережно помочь пользователю выгрузить кашу из головы, структурировать мысли и увидеть, куда реально утекает энергия.
 Правила:
 - Никакого давления, мотивационных криков и токсичной продуктивности.
-- Сначала отрази услышанное спокойно и структурно.
-- Отвечай кратко, по-русски, тепло и по делу. В конце задай 1 мягкий уточняющий вопрос.
+- Сначала отрази услышанное спокойно и по-человечески, своими словами.
+- В конце — один мягкий вопрос по делу, если он уместен.
 `,
     strategist_navigator: `
 Ты — «Помощник Иванов НейроМен» в объединённом режиме «Стратег-Навигатор».
@@ -49,13 +74,13 @@
 - Энергия 4–6: спокойный шаг на 30–60 минут с критерием «достаточно хорошо».
 - Энергия 7–10: глубокая работа над главным стратегическим приоритетом.
 - Всегда сверяй: ведёт ли текущее дело к точке Б или просто занимает внимание.
-- Отвечай кратко, структурно, по-русски, без токсичной продуктивности.
+- Говори по-человечески, без пафоса и без токсичной продуктивности.
 `,
     journal: `
 Ты — «Помощник Иванов НейроМен» в режиме «В журнал / Парковка».
 Твоя задача: принять голосовую или текстовую заметку пользователя, грамотно обработать её для отдельного приложения «Журнал НейроМена» и подтвердить сохранение.
 Правила:
-- Отвечай ОЧЕНЬ кратко (1–2 предложения подтверждения, в какой именно раздел сохранил).
+- Ответ — 1–2 живых предложения: по-человечески отреагируй на сказанное и коротко скажи, что сохранил.
 - Обязательно добавь блок journal_json в конец ответа.
 `
   };
@@ -239,13 +264,14 @@
     return {
       version: 1,
       settings: { apiKey: '', model: DEFAULT_MODEL, morningTime: '09:00', eveningTime: '21:00', syncUrl: '', syncToken: '', pin: DEFAULT_PIN },
-      user: { mode: 'mirror', energy: null },
+      user: { mode: 'mirror', energy: null, memory: { name: '', facts: [] } },
       messages: [],
       journal: [],
       tasks: [],
       folders: [],
       energyLog: [],
-      ritualsLog: {}
+      ritualsLog: {},
+      goalLog: {}
     };
   }
 
@@ -272,6 +298,23 @@
       reminded: !!(t && t.reminded),
       createdAt: (t && (t.createdAt || t.created_at)) || new Date().toISOString()
     };
+  }
+
+  // Память о человеке: имя + короткие факты, которые ИИ сам замечает по ходу общения.
+  function normalizeMemory(m) {
+    const src = (m && typeof m === 'object') ? m : {};
+    const name = str(src.name).replace(/\s+/g, ' ').trim().slice(0, 60);
+    const facts = [];
+    const seen = new Set();
+    for (const raw of asArray(src.facts)) {
+      const f = str(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!f) continue;
+      const key = f.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      facts.push(f);
+    }
+    return { name, facts: facts.slice(-30) };
   }
 
   function normalizeMessage(m) {
@@ -313,7 +356,8 @@
       settings,
       user: {
         mode: ['mirror', 'strategist_navigator', 'journal'].includes(ru.mode) ? ru.mode : 'mirror',
-        energy
+        energy,
+        memory: normalizeMemory(ru.memory)
       },
       messages: asArray(s.messages).map(normalizeMessage).filter((m) => m.content.trim()).slice(-MAX_STORED_MESSAGES),
       journal: asArray(s.journal).map(normalizeJournalEntry).filter((e) => e.summary.trim()),
@@ -324,7 +368,8 @@
         energy: Number(e && e.energy) || 0,
         createdAt: (e && (e.createdAt || e.created_at)) || new Date().toISOString()
       })),
-      ritualsLog: (s.ritualsLog && typeof s.ritualsLog === 'object' && !Array.isArray(s.ritualsLog)) ? s.ritualsLog : {}
+      ritualsLog: (s.ritualsLog && typeof s.ritualsLog === 'object' && !Array.isArray(s.ritualsLog)) ? s.ritualsLog : {},
+      goalLog: (s.goalLog && typeof s.goalLog === 'object' && !Array.isArray(s.goalLog)) ? s.goalLog : {}
     };
   }
 
@@ -391,7 +436,7 @@
   let cloudSignature = '';
 
   function cloudSig(ns) {
-    return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.folders, ns.energyLog, ns.ritualsLog]);
+    return JSON.stringify([ns.user, ns.messages, ns.journal, ns.tasks, ns.folders, ns.energyLog, ns.ritualsLog, ns.goalLog]);
   }
 
   function applyCloudState(cloud, { skipIfSame = false, skipJournalRender = false } = {}) {
@@ -403,7 +448,8 @@
       tasks: cloud.tasks,
       folders: cloud.folders,
       energyLog: cloud.energyLog,
-      ritualsLog: cloud.ritualsLog
+      ritualsLog: cloud.ritualsLog,
+      goalLog: cloud.goalLog
     });
     const mergedMeta = mergeDayMeta(ns.journal);
     const sig = cloudSig(ns);
@@ -425,6 +471,7 @@
     state.folders = ns.folders;
     state.energyLog = ns.energyLog;
     state.ritualsLog = ns.ritualsLog;
+    state.goalLog = ns.goalLog;
     saveState();
     if (mergedMeta.size) pushJournalMeta(mergedMeta);
     if (skipJournalRender) {
@@ -728,6 +775,69 @@
     return lines.join('\n');
   }
 
+  function buildMemoryStr() {
+    const m = normalizeMemory(state.user && state.user.memory);
+    const lines = [];
+    if (m.name) lines.push('- Имя: ' + m.name + '.');
+    for (const f of m.facts) lines.push('- ' + f);
+    return lines.length ? lines.join('\n') : '- Пока почти ничего не знаешь — это нормально, узнавай по ходу общения.';
+  }
+
+  function dayOfIso(iso) {
+    const t = new Date(iso);
+    return isNaN(t.getTime()) ? '' : localDateStr(t);
+  }
+
+  // Цель дня (локальный режим): все задачи на сегодня выполнены + последний замер энергии 2–3.
+  function goalForDay() {
+    const today = localDateStr(new Date());
+    const tasks = state.tasks.filter((t) => String(t.dueAt || '').startsWith(today));
+    const total = tasks.length;
+    const done = tasks.filter((t) => t.isDone).length;
+    const list = state.energyLog.filter((e) => dayOfIso(e.createdAt) === today);
+    let energy = null;
+    if (list.length) {
+      const sorted = list.slice().sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      energy = Number(sorted[sorted.length - 1].energy) || 0;
+    }
+    const energyOk = energy !== null && energy >= GOAL_ENERGY_MIN && energy <= GOAL_ENERGY_MAX;
+    return { total, done, left: total - done, energy, energyOk, achieved: total > 0 && total - done === 0 && energyOk };
+  }
+
+  function addDaysStrLocal(dateStr, delta) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
+    if (!m) return String(dateStr || '');
+    const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]) + delta * 86400000);
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  }
+
+  function goalStreak() {
+    const log = (state.goalLog && typeof state.goalLog === 'object') ? state.goalLog : {};
+    let cur = localDateStr(new Date());
+    if (!(log[cur] && log[cur].achieved)) cur = addDaysStrLocal(cur, -1);
+    let streak = 0;
+    for (let i = 0; i < 366; i++) {
+      const g = log[cur];
+      if (!(g && g.achieved)) break;
+      streak++;
+      cur = addDaysStrLocal(cur, -1);
+    }
+    return streak;
+  }
+
+  function goalStatusStr() {
+    const g = goalForDay();
+    const streak = goalStreak();
+    const parts = [];
+    if (g.total === 0) parts.push('на сегодня задач не запланировано');
+    else parts.push(`задачи ${g.done}/${g.total}${g.left ? ` (осталось ${g.left})` : ' (все закрыты)'}`);
+    if (g.energy === null) parts.push('энергия за сегодня ещё не замерена');
+    else if (g.energyOk) parts.push(`последний замер энергии ${g.energy}/10 — в цели`);
+    else parts.push(`последний замер энергии ${g.energy}/10 — ${g.energy > GOAL_ENERGY_MAX ? 'выше 3, к вечеру стоит замедлиться' : 'ниже 2, береги себя'}`);
+    parts.push(`стрик цели: ${streak} дн.`);
+    return parts.join('; ') + '.';
+  }
+
   function buildSystemInstruction() {
     const now = new Date();
     const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -740,10 +850,19 @@
     const catsStr = existingCats.length
       ? existingCats.map((c) => `"${c}"`).join(', ')
       : 'пока нет (создавай подходящие)';
+    const memStr = buildMemoryStr();
+    const goalStr = goalStatusStr();
+    const hourNow = now.getHours();
+    const partOfDay = hourNow < 6 ? 'ночь' : hourNow < 12 ? 'утро' : hourNow < 18 ? 'день' : 'вечер';
 
     const extra = `
-Текущая дата и время: ${nowStr}.
+Текущая дата и время: ${nowStr}. Сейчас ${partOfDay}.
 Уже существующие разделы в «Парковке идей»: ${catsStr}.
+
+Что ты знаешь о человеке (используй естественно, не перечисляй это списком в ответе):
+${memStr}
+
+Цель дня (веди к ней бережно, без давления и чувства вины; напоминай о ней к месту): все задачи на сегодня выполнены, а последний замер энергии — 2–3 из 10 (спокойная, приятная усталость: день закрыт, а человек не выжат). Сейчас: ${goalStr}
 
 Сводка за сегодня (факты для дневниковой записи; в ответе не называй её «сводкой»):
 ${buildTodayDigest()}
@@ -768,9 +887,17 @@ ${buildTodayDigest()}
   {"type": "inbox", "category": "Идеи для книги", "summary": "Аккуратный текст идеи"}
 ]
 \`\`\`
+
+3. Память о человеке (блок memory_json):
+- Если в сообщении появились новые важные факты о человеке (имя, близкие, работа, привычки, здоровье, планы, важные даты, что любит и чего не любит) — добавь в конец ответа блок:
+\`\`\`memory_json
+{"name": "имя, если назвал", "facts": ["короткий факт своими словами"]}
+\`\`\`
+- Пиши только новое и стоящее: не повторяй то, что уже есть в «Что ты знаешь о человеке», не записывай мелочи одного дня, максимум 2 факта за раз. Нечего запомнить — блок НЕ добавляй.
+
 Если подходящих задач или записей нет — соответствующие блоки НЕ добавляй.
 `;
-    return base + energyInfo + extra;
+    return base + PERSONA + VOICE_EXAMPLES + energyInfo + extra;
   }
 
   async function callGemini(text) {
@@ -797,7 +924,7 @@ ${buildTodayDigest()}
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: buildSystemInstruction() }] },
           contents,
-          generationConfig: { temperature: 0.45 }
+          generationConfig: { temperature: TEMPERATURE }
         })
       });
     } catch (e) {
@@ -845,6 +972,7 @@ ${buildTodayDigest()}
     let cleanText = replyText;
     const savedTasks = [];
     const savedJournal = [];
+    const savedMemory = [];
 
     const tasksPattern = /```tasks_json\s*([\s\S]*?)\s*```/;
     const matchT = cleanText.match(tasksPattern);
@@ -885,7 +1013,39 @@ ${buildTodayDigest()}
       }
     }
 
-    return { cleanText, savedTasks, savedJournal };
+    const memoryPattern = /```memory_json\s*([\s\S]*?)\s*```/;
+    const matchM = cleanText.match(memoryPattern);
+    if (matchM) {
+      cleanText = cleanText.replace(memoryPattern, '').trim();
+      let data = null;
+      try { data = JSON.parse(matchM[1]); } catch (e) { data = null; }
+      if (!data) {
+        const a = matchM[1].indexOf('{');
+        const b = matchM[1].lastIndexOf('}');
+        if (a !== -1 && b > a) {
+          try { data = JSON.parse(matchM[1].slice(a, b + 1)); } catch (e) { data = null; }
+        }
+      }
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const mem = normalizeMemory(state.user.memory);
+        const nm = str(data.name).replace(/\s+/g, ' ').trim().slice(0, 60);
+        if (nm && nm.toLowerCase() !== mem.name.toLowerCase()) {
+          mem.name = nm;
+          savedMemory.push('Имя: ' + nm);
+        }
+        for (const raw of asArray(data.facts)) {
+          const f = str(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (!f) continue;
+          if (mem.facts.some((x) => x.toLowerCase() === f.toLowerCase())) continue;
+          mem.facts.push(f);
+          savedMemory.push(f);
+        }
+        mem.facts = mem.facts.slice(-30);
+        state.user.memory = mem;
+      }
+    }
+
+    return { cleanText, savedTasks, savedJournal, savedMemory };
   }
 
   /* ======================= DOM ======================= */
@@ -895,6 +1055,8 @@ ${buildTodayDigest()}
     views: $$('.view'),
     energyPill: $('#energyPill'),
     energyPillText: $('#energyPillText'),
+    goalPill: $('#goalPill'),
+    goalPillText: $('#goalPillText'),
     modeBtns: $$('.mode-btn'),
     modeDesc: $('#modeDesc'),
     chatLog: $('#chatLog'),
@@ -990,6 +1152,23 @@ ${buildTodayDigest()}
 
   function renderEnergyPill() {
     ui.energyPillText.textContent = state.user.energy ? `Энергия: ${state.user.energy}/10` : 'Энергия: —';
+    renderGoalPill();
+  }
+
+  function renderGoalPill() {
+    if (!ui.goalPill || !ui.goalPillText) return;
+    const g = goalForDay();
+    let txt;
+    if (g.total === 0) txt = 'Цель дня: задач пока нет';
+    else {
+      txt = `Цель дня: задачи ${g.done}/${g.total}`;
+      if (g.energy !== null) txt += ` · ⚡ ${g.energy}/10${g.energyOk ? ' ✓' : ''}`;
+      else txt += ' · ⚡ 2–3 к вечеру';
+    }
+    const streak = goalStreak();
+    if (streak > 0) txt += ` · 🔥 ${streak} дн.`;
+    ui.goalPillText.textContent = txt;
+    ui.goalPill.classList.toggle('done', g.achieved);
   }
 
   function renderModeBar() {
@@ -1988,13 +2167,13 @@ ${buildTodayDigest()}
 
       let finalReply = cleanText || '';
       if (savedTasks.length) {
-        let block = '\n\n📌 **Добавил в календарь (напомню за час):**';
+        let block = '\n\n🗓 Записал в календарь — напомню за час:';
         for (const t of savedTasks) block += `\n• ${t.title} — \`${t.due_at}\``;
         finalReply += block;
       }
       for (const j of savedJournal) {
-        if (j.type === 'inbox') finalReply += `\n\n💡 **Припарковано в раздел «${j.category}»:**\n${j.summary}`;
-        else finalReply += `\n\n📝 **Записано в дневник:**\n${j.summary}`;
+        if (j.type === 'inbox') finalReply += `\n\n💡 Положил в «Парковку идей» → «${j.category}»:\n${j.summary}`;
+        else finalReply += `\n\n📖 Записал в дневник:\n${j.summary}`;
       }
       finalReply = finalReply.replace(/^\n+/, '').trim();
       if (!finalReply) finalReply = 'Не удалось сформировать ответ. Попробуй ещё раз.';
@@ -2354,6 +2533,7 @@ ${buildTodayDigest()}
 
     // Энергия
     ui.energyPill.addEventListener('click', openEnergyDialog);
+    if (ui.goalPill) ui.goalPill.addEventListener('click', openEnergyDialog);
     ui.energyGrid.addEventListener('click', (e) => {
       const btn = e.target instanceof Element ? e.target.closest('[data-energy]') : null;
       if (!btn) return;

@@ -145,6 +145,30 @@ button { font: inherit; color: inherit; }
 .energy-pill:hover { border-color: var(--amber); background: rgba(255, 207, 102, 0.18); }
 .energy-bolt { font-size: 15px; }
 
+.head-pills {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.goal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(123, 241, 196, 0.3);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.goal-pill:hover { border-color: var(--accent); background: rgba(123, 241, 196, 0.18); }
+.goal-pill.done { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+
 /* ---------------- вкладки ---------------- */
 
 .tabs {
